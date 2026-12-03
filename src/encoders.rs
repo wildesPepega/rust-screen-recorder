@@ -3,8 +3,42 @@
 use crate::config::{AudioCodec, AudioSettings, Backend, Codec, Container, RateControl, Speed, VideoParams};
 use std::process::{Command, Stdio};
 
+/// Release builds contain FFmpeg and run themselves as `ffmpeg`. `/proc/self/exe` also works
+/// after the file on disk was replaced by an update.
+fn ffmpeg_program() -> Command {
+    if cfg!(bundled_ffmpeg) {
+        let mut c = Command::new("/proc/self/exe");
+        c.arg(BUNDLED_ARG);
+        c
+    } else {
+        Command::new("ffmpeg")
+    }
+}
+
+/// First argument that turns this program into the bundled `ffmpeg`.
+pub const BUNDLED_ARG: &str = "__ffmpeg";
+
+/// Run the bundled `ffmpeg` with the remaining arguments; never returns.
+#[cfg(bundled_ffmpeg)]
+pub fn run_bundled() -> ! {
+    use std::os::unix::ffi::OsStringExt;
+    unsafe extern "C" {
+        fn rsr_ffmpeg_main(argc: libc::c_int, argv: *mut *mut libc::c_char) -> libc::c_int;
+    }
+    let mut argv: Vec<*mut libc::c_char> = std::iter::once("ffmpeg".into())
+        .chain(std::env::args_os().skip(2))
+        .map(|a| std::ffi::CString::new(a.into_vec()).expect("argument contains NUL").into_raw())
+        .collect();
+    let argc = argv.len() as libc::c_int;
+    argv.push(std::ptr::null_mut());
+    unsafe {
+        libc::prctl(libc::PR_SET_NAME, c"ffmpeg".as_ptr());
+        libc::exit(rsr_ffmpeg_main(argc, argv.as_mut_ptr()))
+    }
+}
+
 pub fn ffmpeg_cmd() -> Command {
-    let mut c = Command::new("ffmpeg");
+    let mut c = ffmpeg_program();
     // Never let game overlays / layers hook into our encoder process.
     for v in ["MANGOHUD", "MANGOHUD_DLSYM", "ENABLE_VKBASALT", "OBS_VKCAPTURE", "LD_PRELOAD"] {
         c.env_remove(v);
@@ -392,5 +426,5 @@ fn test_encoder(codec: Codec, backend: Backend) -> bool {
 }
 
 pub fn ffmpeg_available() -> bool {
-    Command::new("ffmpeg").arg("-version").stdout(Stdio::null()).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false)
+    ffmpeg_program().arg("-version").stdout(Stdio::null()).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false)
 }

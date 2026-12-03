@@ -1,8 +1,32 @@
-// Generates FFmpeg/libva bindings against the system headers at build time, so the program
-// always matches the installed FFmpeg version.
+// Generates FFmpeg/libva bindings at build time.
+//
+// * default: against the system FFmpeg (dynamically linked)
+// * RSR_FFMPEG_DIR=<prefix>: FFmpeg including the `ffmpeg` program is linked statically into the
+//   binary (release builds, see packaging/Dockerfile)
 fn main() {
+    println!("cargo:rerun-if-env-changed=RSR_FFMPEG_DIR");
+    println!("cargo:rustc-check-cfg=cfg(bundled_ffmpeg)");
     let mut include_paths = vec![];
-    for lib in ["libavutil", "libavcodec", "libavformat", "libavfilter", "libva"] {
+    let bundled = std::env::var("RSR_FFMPEG_DIR").ok();
+    if let Some(dir) = &bundled {
+        println!("cargo:rustc-cfg=bundled_ffmpeg");
+        println!("cargo:rustc-link-search=native={dir}/lib");
+        // Dependents first: the linker resolves from left to right.
+        for lib in [
+            "fftools", "avdevice", "avfilter", "avformat", "avcodec", "swscale", "swresample", "avutil",
+            "x264", "x265", "numa", "SvtAv1Enc", "vpx", "opus", "vpl", "stdc++",
+        ] {
+            println!("cargo:rustc-link-lib=static:-bundle={lib}");
+        }
+        for lib in ["libva-drm", "libdrm", "libpulse"] {
+            pkg_config::Config::new().probe(lib).unwrap_or_else(|e| panic!("{lib} not found: {e}"));
+        }
+        println!("cargo:rustc-link-lib=m");
+        include_paths.push(std::path::PathBuf::from(dir).join("include"));
+    }
+    let libs: &[&str] =
+        if bundled.is_some() { &["libva"] } else { &["libavutil", "libavcodec", "libavformat", "libavfilter", "libva"] };
+    for lib in libs {
         let l = pkg_config::Config::new().probe(lib).unwrap_or_else(|e| panic!("{lib} not found: {e}"));
         include_paths.extend(l.include_paths);
     }

@@ -95,7 +95,7 @@ ShadowPlay-style instant replay, recording and game capture for **KDE Plasma 6 (
 ## Requirements
 
 - **KDE Plasma 6** on Wayland (KWin provides the portal-free screencast interface)
-- **PipeWire**, **FFmpeg** (the `ffmpeg`/`ffprobe` tools and the libraries)
+- **PipeWire** and glibc 2.36 or newer. Releases contain **FFmpeg**; no FFmpeg package is needed.
 - For zero-copy GPU encoding: a VA-API driver (Mesa for AMD/Intel)
 
 ## Install
@@ -127,9 +127,8 @@ or update by hand with `rust-screen-recorder update`. Development builds (run fr
 read-only installs (e.g. a distribution package in `/usr/bin`) are never overwritten; they only
 get a notice.
 
-The release binary is built on Arch Linux against **FFmpeg 9 (libavcodec 63)**, PipeWire 1.x and
-libva 2. With other FFmpeg versions, build from source: the bindings are generated at build
-time, so a source build always matches the system FFmpeg.
+The release binary contains FFmpeg 9.1 and is built on Debian 12 (`packaging/build-release.sh`).
+FFmpeg updates of your distribution do not affect it.
 
 On the very first start KWin may not yet know the launcher entry. If the overlay says "screen
 capture not permitted", run `rust-screen-recorder ctl quit` and start it once more.
@@ -140,9 +139,12 @@ Needs Rust (stable), clang/libclang, and the FFmpeg, libva, PipeWire and Wayland
 files (on Arch they are included in the normal packages).
 
 ```sh
-cargo build --release
+cargo build --release                          # uses the system FFmpeg; rebuild after a major FFmpeg update
 ./target/release/rust-screen-recorder          # starts the recorder in the background (again: shows the overlay)
 ```
+
+Release build with FFmpeg included (needs only Docker): `packaging/build-release.sh` writes the
+archive and checksum to `dist/`.
 
 On first start the app writes its launcher entry
 `~/.local/share/applications/rust-screen-recorder.desktop`. KWin grants the screencast interface
@@ -188,7 +190,8 @@ Toasts: own Wayland connection ─▶ zwlr_layer_shell overlay surface (tiny-ski
 ```
 
 Building needs the FFmpeg and libva development headers plus libclang: the bindings are
-generated at build time (`build.rs`), so they always match the installed FFmpeg.
+generated at build time (`build.rs`). With `RSR_FFMPEG_DIR` set, FFmpeg is linked statically and
+the program starts itself as `ffmpeg` (see `packaging/Dockerfile`).
 
 ## License
 

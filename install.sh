@@ -50,11 +50,6 @@ fi
 [ "$(uname -s)" = "Linux" ] || die "only Linux is supported"
 [ "$(uname -m)" = "x86_64" ] || die "release builds are x86_64 only – please build from source"
 for c in curl tar sha256sum; do command -v "$c" >/dev/null || die "'$c' is required"; done
-command -v ffmpeg >/dev/null || warn "ffmpeg is not installed – recording will not work until you install it"
-if ! { ldconfig -p 2>/dev/null || true; } | grep -q 'libavcodec.so.63'; then
-    warn "FFmpeg 9 (libavcodec.so.63) was not found. The release binary needs it;"
-    warn "on other FFmpeg versions build from source: https://github.com/$REPO#build-from-source"
-fi
 case "${XDG_CURRENT_DESKTOP:-}" in *KDE*) ;; *) warn "this program is made for KDE Plasma 6 (Wayland)" ;; esac
 
 # --- find release -----------------------------------------------------------------------------
