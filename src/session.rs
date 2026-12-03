@@ -77,7 +77,7 @@ impl EncoderSession {
         };
         if gpu {
             // Already-encoded video arrives as NUT; FFmpeg only adds audio and muxes.
-            cmd.args(["-f", "nut", "-thread_queue_size", "512", "-i", "pipe:0"]);
+            cmd.args(["-f", "nut", "-i", "pipe:0"]);
             cmd.args(ain);
             cmd.args(["-map", "0:v", "-c:v", "copy"]);
         } else {
@@ -85,7 +85,7 @@ impl EncoderSession {
             let size = format!("{}x{}", input.width, input.height);
             cmd.args([
                 "-f", "rawvideo", "-pix_fmt", input.pix_fmt, "-video_size", &size, "-framerate", &fps,
-                "-use_wallclock_as_timestamps", "1", "-thread_queue_size", "64", "-i", "pipe:0",
+                "-use_wallclock_as_timestamps", "1", "-i", "pipe:0",
             ]);
             cmd.args(ain);
             cmd.args(encoders::video_args(video, backend, input)?);

@@ -283,7 +283,7 @@ pub fn audio_input_args(a: &AudioSettings) -> (Vec<String>, usize) {
     for d in &a.devices {
         let name = if d.name.trim().is_empty() { "@DEFAULT_MONITOR@" } else { d.name.trim() };
         v.extend(
-            ["-f", "pulse", "-thread_queue_size", "4096", "-sample_rate", "48000", "-channels", "2", "-fragment_size", "3840", "-i", name]
+            ["-f", "pulse", "-sample_rate", "48000", "-channels", "2", "-fragment_size", "3840", "-i", name]
                 .iter()
                 .map(|s| s.to_string()),
         );

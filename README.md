@@ -135,16 +135,50 @@ capture not permitted", run `rust-screen-recorder ctl quit` and start it once mo
 
 ## Build from source
 
-Needs Rust (stable), clang/libclang, and the FFmpeg, libva, PipeWire and Wayland development
-files (on Arch they are included in the normal packages).
+There are two ways. The first one is recommended.
+
+### With FFmpeg included (recommended)
+
+This is how the releases are made. You only need **Docker** (running, and usable by your user) and
+an internet connection. FFmpeg and all build tools stay inside the container.
 
 ```sh
-cargo build --release                          # uses the system FFmpeg; rebuild after a major FFmpeg update
-./target/release/rust-screen-recorder          # starts the recorder in the background (again: shows the overlay)
+git clone https://github.com/wildesPepega/rust-screen-recorder
+cd rust-screen-recorder
+packaging/build-release.sh
 ```
 
-Release build with FFmpeg included (needs only Docker): `packaging/build-release.sh` writes the
-archive and checksum to `dist/`.
+The first build takes several minutes; later ones are much faster. Results:
+
+- `dist/rust-screen-recorder-v<version>-x86_64-linux.tar.gz` and its `.sha256` file
+- `target/portable/build/release/rust-screen-recorder`, the finished program
+
+Install and start it:
+
+```sh
+~/.local/bin/rust-screen-recorder ctl quit     # only if it is already running
+install -Dm755 target/portable/build/release/rust-screen-recorder ~/.local/bin/rust-screen-recorder
+~/.local/bin/rust-screen-recorder              # starts in the background (again: shows the overlay)
+```
+
+Automatic updates replace this build as soon as a newer release exists. To keep your own build,
+turn them off in *Global Settings → General → Updates*.
+
+### With the FFmpeg of your system
+
+Faster to build and handy for development, but the program must be **rebuilt after every major
+FFmpeg update**. It is tested with FFmpeg 9.1. Needs Rust (stable), clang/libclang, pkg-config, and
+the development files of FFmpeg, libva, PipeWire and Wayland. On Arch:
+
+```sh
+sudo pacman -S --needed rust clang gcc pkgconf ffmpeg libva libdrm pipewire libpulse wayland libxkbcommon
+cargo build --release
+./target/release/rust-screen-recorder
+```
+
+If you use `rustup`, leave out `rust` and run `rustup default stable` once.
+
+### First start
 
 On first start the app writes its launcher entry
 `~/.local/share/applications/rust-screen-recorder.desktop`. KWin grants the screencast interface
