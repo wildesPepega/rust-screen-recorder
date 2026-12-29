@@ -43,7 +43,11 @@ pub fn fmt_duration(secs: u64) -> String {
     format!("{:02}:{:02}:{:02}", secs / 3600, (secs / 60) % 60, secs % 60)
 }
 
+pub fn open_path(path: &std::path::Path) {
+    let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+}
+
 pub fn open_folder(path: &std::path::Path) {
     let _ = std::fs::create_dir_all(path);
-    let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    open_path(path);
 }

@@ -1,6 +1,6 @@
-//! Settings editor – shown inside the in-game overlay (there is no separate settings window).
+//! Settings pages of the in-game overlay (there is no separate settings window).
 
-use super::theme::{ACCENT, RED, TEXT_DIM};
+use super::theme::{bold, hint, palette, LABEL_W};
 use super::{fmt_duration, send_async};
 use crate::config::*;
 use crate::ipc::{Request, Status};
@@ -9,6 +9,7 @@ use std::sync::mpsc::{channel, Receiver};
 
 pub fn parse_tab(s: &str) -> Option<Tab> {
     Some(match s {
+        "capture" => Tab::Capture,
         "general" | "global" => Tab::General,
         "overlay" | "overlays" => Tab::Overlay,
         "replay" => Tab::Replay,
@@ -22,6 +23,8 @@ pub fn parse_tab(s: &str) -> Option<Tab> {
 
 #[derive(PartialEq, Clone, Copy, Debug)]
 pub enum Tab {
+    /// The start page; drawn by the overlay itself.
+    Capture,
     General,
     Overlay,
     Replay,
@@ -32,28 +35,22 @@ pub enum Tab {
 }
 
 impl Tab {
-    /// Pages of the "Global Settings" section.
-    pub const GLOBAL: [Tab; 5] = [Tab::General, Tab::Overlay, Tab::Hotkeys, Tab::Games, Tab::Status];
-    pub fn is_global(self) -> bool {
-        Tab::GLOBAL.contains(&self)
-    }
+    /// Navigation, in visual groups.
+    pub const NAV: [&[Tab]; 3] = [
+        &[Tab::Capture],
+        &[Tab::Replay, Tab::Recording, Tab::Overlay, Tab::Games],
+        &[Tab::General, Tab::Hotkeys, Tab::Status],
+    ];
     pub fn title(self) -> &'static str {
         match self {
+            Tab::Capture => "Capture",
             Tab::General => "General",
-            Tab::Overlay => "Overlay",
-            Tab::Replay => "Instant Replay Settings",
-            Tab::Recording => "Recording Settings",
+            Tab::Overlay => "Video overlays",
+            Tab::Replay => "Instant Replay",
+            Tab::Recording => "Recording",
             Tab::Hotkeys => "Hotkeys",
             Tab::Games => "Games",
             Tab::Status => "Status",
-        }
-    }
-    /// Heading of the panel this tab belongs to.
-    pub fn section(self) -> &'static str {
-        if self.is_global() {
-            "Global Settings"
-        } else {
-            self.title()
         }
     }
 }
@@ -253,8 +250,28 @@ impl SettingsEditor {
         }
     }
 
-    pub fn set_tab(&mut self, t: Tab) {
+    pub fn tab(&self) -> Tab {
+        self.tab
+    }
+
+    /// Go to another page. Unsaved changes stay in the editor.
+    pub fn open(&mut self, t: Tab) {
+        self.reload();
+        self.info.clear();
+        self.capture_key = None;
+        self.stop_previews();
         self.tab = t;
+    }
+
+    /// The configuration as it is on disk.
+    pub fn saved(&self) -> &Config {
+        &self.saved
+    }
+
+    /// The daemon stores the capture mode itself; saving other settings must not undo that.
+    pub fn capture_mode_changed(&mut self, m: CaptureMode) {
+        self.cfg.general.capture_mode = m;
+        self.saved.general.capture_mode = m;
     }
 
     /// True while a hotkey is being recorded (Esc must not close the overlay then).
@@ -266,15 +283,14 @@ impl SettingsEditor {
         self.cfg != self.saved
     }
 
-    /// Reload from disk (e.g. when the overlay opens the panel again).
-    pub fn reload(&mut self) {
+    fn reload(&mut self) {
         if !self.is_dirty() {
             self.cfg = Config::load();
             self.saved = self.cfg.clone();
         }
     }
 
-    /// Draw tabs + content + save bar into `ui`.
+    /// Draw the current page and the save bar into `ui`.
     pub fn show(&mut self, ui: &mut egui::Ui, st: Option<&Status>) {
         self.poll_browse();
         let ctx = ui.ctx().clone();
@@ -293,55 +309,72 @@ impl SettingsEditor {
             }
         }
 
-        egui::TopBottomPanel::bottom("settings-bottom").frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 6))).show_inside(ui, |ui| {
-            ui.horizontal(|ui| {
-                let dirty = self.is_dirty();
-                if ui.add_enabled(dirty, egui::Button::new(RichText::new("Save & apply").strong())).clicked() {
-                    self.save();
-                }
-                if ui.add_enabled(dirty, egui::Button::new("Revert")).clicked() {
-                    self.cfg = self.saved.clone();
-                }
-                if ui.button("Restore defaults").clicked() {
-                    self.cfg = Config::default();
-                }
-                if dirty {
-                    ui.label(RichText::new("Unsaved changes").color(super::theme::ACCENT));
-                } else {
-                    ui.label(RichText::new(&self.info).color(TEXT_DIM));
-                }
-            });
-        });
-
-        // Replay / Recording are single pages (opened from their tiles); the global section has
-        // its own sub-pages. Nothing appears in two places.
-        if self.tab.is_global() {
-            egui::SidePanel::left("settings-tabs").resizable(false).exact_width(170.0).show_inside(ui, |ui| {
-                ui.add_space(8.0);
-                for t in Tab::GLOBAL {
-                    let r = ui.add_sized([150.0, 30.0], egui::Button::selectable(self.tab == t, t.title()));
-                    if r.clicked() {
-                        self.tab = t;
+        let dirty = self.is_dirty();
+        if dirty || !self.info.is_empty() {
+            egui::TopBottomPanel::bottom("settings-bottom").frame(egui::Frame::new().inner_margin(egui::Margin { top: 12, ..Default::default() })).show_inside(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if !dirty {
+                        ui.label(hint(&self.info));
+                        return;
                     }
-                }
+                    ui.label(if self.info.is_empty() { hint("You have unsaved changes.") } else { RichText::new(&self.info).color(palette().negative) });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let p = palette();
+                        if ui.add(egui::Button::new(RichText::new("Save").color(p.on_accent)).fill(p.accent)).clicked() {
+                            self.save();
+                        }
+                        if ui.button("Discard").clicked() {
+                            self.cfg = self.saved.clone();
+                            self.info.clear();
+                        }
+                    });
+                });
             });
         }
 
-        if self.tab != Tab::Overlay {
-            self.stop_previews();
-        }
-        egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(egui::Margin::same(10))).show_inside(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| match self.tab {
-                Tab::General => self.general_tab(ui, st),
-                Tab::Replay => self.replay_tab(ui, st),
-                Tab::Recording => self.recording_tab(ui, st),
-                Tab::Hotkeys => self.hotkeys_tab(ui),
-                Tab::Games => self.games_tab(ui, st),
-                Tab::Status => self.status_tab(ui, st),
-                Tab::Overlay => self.overlay_tab(ui),
+        egui::CentralPanel::default().frame(egui::Frame::new()).show_inside(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt(self.tab.title()).auto_shrink(false).show(ui, |ui| {
+                // Keep the controls clear of the scroll bar.
+                ui.set_max_width(ui.available_width() - 14.0);
+                match self.tab {
+                    Tab::Capture => {}
+                    Tab::General => self.general_tab(ui, st),
+                    Tab::Replay => self.replay_tab(ui, st),
+                    Tab::Recording => self.recording_tab(ui, st),
+                    Tab::Hotkeys => self.hotkeys_tab(ui),
+                    Tab::Games => self.games_tab(ui, st),
+                    Tab::Status => self.status_tab(ui, st),
+                    Tab::Overlay => self.overlay_tab(ui),
+                }
             });
         });
     }
+}
+
+/// Heading between two groups of settings.
+fn section(ui: &mut egui::Ui, title: &str) {
+    ui.add_space(22.0);
+    ui.label(bold(title, 16.0));
+    ui.add_space(4.0);
+}
+
+/// Text field as high as the buttons next to it.
+fn line_edit(text: &mut String) -> egui::TextEdit<'_> {
+    egui::TextEdit::singleline(text).margin(egui::Margin::symmetric(8, 4))
+}
+
+/// Editor for a list with one name per line. Returns true when it was changed.
+fn name_list(ui: &mut egui::Ui, id: &str, text: &mut String) -> bool {
+    egui::ScrollArea::vertical()
+        .id_salt(id)
+        .max_height(200.0)
+        .show(ui, |ui| ui.add(egui::TextEdit::multiline(text).desired_rows(12).desired_width(f32::INFINITY).code_editor()).changed())
+        .inner
+}
+
+/// Two-column form; the labels are equally wide everywhere, so the controls line up.
+fn form(id: impl std::hash::Hash) -> Grid {
+    Grid::new(id).num_columns(2).min_col_width(LABEL_W).spacing([16.0, 10.0])
 }
 
 fn browse_dir(start: &str) -> Receiver<Option<String>> {
@@ -380,7 +413,7 @@ impl SettingsEditor {
                 PathField::ReplayBuffer => &mut self.cfg.replay.disk_buffer_dir,
                 PathField::RecordingOut => &mut self.cfg.recording.output_dir,
             };
-            ui.add(egui::TextEdit::singleline(val).desired_width(420.0));
+            ui.add(line_edit(val).desired_width(420.0));
             let start = val.clone();
             if ui.button("Browse…").clicked() && self.browse.is_none() {
                 self.browse = Some((field, browse_dir(&start)));
@@ -412,7 +445,7 @@ impl SettingsEditor {
             Ok(()) => {
                 self.saved = self.cfg.clone();
                 send_async(Request::ReloadConfig);
-                self.info = "Settings saved and applied.".into();
+                self.info = "Settings saved.".into();
             }
             Err(e) => self.info = format!("Could not save: {e:#}"),
         }
@@ -421,7 +454,7 @@ impl SettingsEditor {
 
 fn video_ui(ui: &mut egui::Ui, id: &str, v: &mut VideoSettings, st: Option<&Status>) {
     let avail: Vec<(Codec, Backend)> = st.map(|s| s.encoders.clone()).unwrap_or_default();
-    Grid::new(format!("{id}-preset")).num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
+    form(format!("{id}-preset")).show(ui, |ui| {
         ui.label("Quality preset");
         combo(ui, &format!("{id}-p"), &mut v.preset, &Preset::ALL, |p| p.label().into());
         ui.end_row();
@@ -430,7 +463,7 @@ fn video_ui(ui: &mut egui::Ui, id: &str, v: &mut VideoSettings, st: Option<&Stat
         let p = v.effective();
         let backend = crate::encoders::resolve_backend(p.codec, p.backend, &avail);
         ui.label(
-            RichText::new(format!(
+            hint(format!(
                 "{} · {} · up to {}×{} @ {} fps · {} kbit/s VBR · {}",
                 p.codec.label(),
                 backend.map(|b| b.label()).unwrap_or("no encoder found"),
@@ -439,8 +472,7 @@ fn video_ui(ui: &mut egui::Ui, id: &str, v: &mut VideoSettings, st: Option<&Stat
                 p.fps,
                 p.bitrate_kbps,
                 p.container.ext().to_uppercase()
-            ))
-            .color(TEXT_DIM),
+            )),
         );
         if ui.button("Customize this preset…").clicked() {
             v.custom = p;
@@ -449,7 +481,7 @@ fn video_ui(ui: &mut egui::Ui, id: &str, v: &mut VideoSettings, st: Option<&Stat
         return;
     }
     let c = &mut v.custom;
-    Grid::new(format!("{id}-custom")).num_columns(2).spacing([16.0, 10.0]).striped(true).show(ui, |ui| {
+    form(format!("{id}-custom")).show(ui, |ui| {
         ui.label("Codec");
         ComboBox::from_id_salt(format!("{id}-codec")).width(300.0).selected_text(c.codec.label()).show_ui(ui, |ui| {
             for codec in Codec::ALL {
@@ -492,7 +524,7 @@ fn video_ui(ui: &mut egui::Ui, id: &str, v: &mut VideoSettings, st: Option<&Stat
             ui.add(DragValue::new(&mut c.width).range(0..=7680).suffix(" w"));
             ui.label("×");
             ui.add(DragValue::new(&mut c.height).range(0..=4320).suffix(" h"));
-            ui.label(RichText::new("max. size, aspect ratio is kept, 0 = native").color(TEXT_DIM));
+            ui.label(hint("Maximum size. The aspect ratio is kept, 0 means native."));
         });
         ui.end_row();
 
@@ -535,25 +567,29 @@ fn video_ui(ui: &mut egui::Ui, id: &str, v: &mut VideoSettings, st: Option<&Stat
         ui.end_row();
     });
     if c.container == Container::Webm && matches!(c.codec, Codec::H264 | Codec::Hevc) {
-        ui.label(RichText::new("WebM cannot hold H.264/HEVC – MKV will be used instead.").color(RED));
+        ui.label(RichText::new("WebM cannot hold H.264/HEVC – MKV will be used instead.").color(palette().negative));
     }
 }
 
 fn audio_ui(ui: &mut egui::Ui, id: &str, a: &mut AudioSettings, devices: &[AudioDevice]) {
-    ui.label(RichText::new("Record from these devices – add as many outputs and inputs as you like.").color(TEXT_DIM));
+    ui.label(hint("Outputs record what you hear, inputs record microphones."));
     let mut remove = None;
-    Grid::new(format!("{id}-devs")).num_columns(4).spacing([12.0, 8.0]).striped(true).show(ui, |ui| {
+    Grid::new(format!("{id}-devs")).num_columns(5).spacing([16.0, 8.0]).show(ui, |ui| {
         for (i, d) in a.devices.iter_mut().enumerate() {
-            let icon = match d.kind {
-                AudioKind::Output => "🔊",
-                AudioKind::Input => "🎤",
+            let kind = match d.kind {
+                AudioKind::Output => "Output",
+                AudioKind::Input => "Input",
             };
-            ui.label(format!("{icon}  {}", d.label)).on_hover_text(&d.name);
-            ui.add(Slider::new(&mut d.volume, 0..=200).suffix(" %").text("volume"));
+            ui.label(hint(kind));
+            ui.label(&d.label).on_hover_text(&d.name);
+            ui.scope(|ui| {
+                ui.spacing_mut().slider_width = 140.0;
+                ui.add(Slider::new(&mut d.volume, 0..=200).suffix(" %"))
+            })
+            .response
+            .on_hover_text("Volume");
             if !a.merge {
-                ui.label(RichText::new(format!("Track {}", i + 1)).color(TEXT_DIM));
-            } else {
-                ui.label("");
+                ui.label(hint(format!("Track {}", i + 1)));
             }
             if ui.button("Remove").clicked() {
                 remove = Some(i);
@@ -565,10 +601,10 @@ fn audio_ui(ui: &mut egui::Ui, id: &str, a: &mut AudioSettings, devices: &[Audio
         a.devices.remove(i);
     }
     if a.devices.is_empty() {
-        ui.label(RichText::new("No audio will be recorded.").color(TEXT_DIM));
+        ui.label(hint("No audio will be recorded."));
     }
     ui.horizontal(|ui| {
-        for (kind, title) in [(AudioKind::Output, "+ Add output (what you hear)"), (AudioKind::Input, "+ Add input (microphone)")] {
+        for (kind, title) in [(AudioKind::Output, "Add output"), (AudioKind::Input, "Add input")] {
             ui.menu_button(title, |ui| {
                 for d in devices.iter().filter(|d| d.kind == kind) {
                     let already = a.devices.iter().any(|x| x.name == d.name);
@@ -580,7 +616,7 @@ fn audio_ui(ui: &mut egui::Ui, id: &str, a: &mut AudioSettings, devices: &[Audio
             });
         }
     });
-    Grid::new(format!("{id}-audio")).num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
+    form(format!("{id}-audio")).show(ui, |ui| {
         ui.label("Tracks");
         ui.horizontal(|ui| {
             ui.radio_value(&mut a.merge, true, "Mix into one track");
@@ -625,10 +661,8 @@ fn key_string(ctx: &egui::Context) -> Option<String> {
 
 impl SettingsEditor {
     fn general_tab(&mut self, ui: &mut egui::Ui, st: Option<&Status>) {
-        ui.heading("General");
-        ui.add_space(6.0);
         let g = &mut self.cfg.general;
-        Grid::new("general").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
+        form("general").show(ui, |ui| {
             ui.label("Monitor");
             let outputs = st.map(|s| s.outputs.clone()).unwrap_or_default();
             let cur = if g.monitor.is_empty() { "Primary / first monitor".to_string() } else { g.monitor.clone() };
@@ -656,39 +690,35 @@ impl SettingsEditor {
             ui.end_row();
             ui.label("Notifications");
             ui.vertical(|ui| {
-                ui.checkbox(&mut g.overlay_notifications, "In-game overlay notifications (replay on/off, clip saved, recording …)");
-                ui.checkbox(&mut g.notifications, "Also send desktop notifications (Plasma notification centre)");
+                ui.checkbox(&mut g.overlay_notifications, "Show notifications over the game");
+                ui.checkbox(&mut g.notifications, "Also send them to the Plasma notification centre");
             });
             ui.end_row();
             ui.label("GPU");
-            ui.checkbox(&mut g.zero_copy, "Zero-copy GPU capture & encoding (VA-API) – lowest CPU load");
+            ui.checkbox(&mut g.zero_copy, "Capture and encode on the GPU without copying (VA-API)");
             ui.end_row();
             ui.label("Updates");
-            ui.checkbox(&mut g.auto_update, format!("Check for updates at every start and install them automatically (current: v{})", crate::updater::CURRENT));
+            ui.checkbox(&mut g.auto_update, "Install new versions automatically at start");
             ui.end_row();
             ui.label("Autostart");
             ui.checkbox(&mut g.autostart, "Start in the background when I log in");
             ui.end_row();
         });
-        ui.add_space(12.0);
-        ui.label(
-            RichText::new(
-                "Screen capture uses KWin's own screencast interface directly – the KDE \"Select what to share\" dialog \
-                 (xdg-desktop-portal) is never shown and no permissions or tokens are stored in any KDE configuration.",
-            )
-            .color(TEXT_DIM),
-        );
+        section(ui, "Reset");
+        if ui.button("Restore defaults").on_hover_text("Affects every page. Nothing changes until you save.").clicked() {
+            self.cfg = Config::default();
+        }
     }
 
     fn replay_tab(&mut self, ui: &mut egui::Ui, st: Option<&Status>) {
         ui.add_space(2.0);
-        Grid::new("replay").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
+        form("replay").show(ui, |ui| {
             let r = &mut self.cfg.replay;
             ui.label("Replay length");
             ui.add(Slider::new(&mut r.duration_secs, 5..=1200).suffix(" s").logarithmic(true));
             ui.end_row();
-            ui.label("Auto start");
-            ui.checkbox(&mut r.auto_start, "Turn on automatically (Auto/Desktop: at start · Game: when a game starts)");
+            ui.label("Automatic start");
+            ui.checkbox(&mut r.auto_start, "Turn on by itself");
             ui.end_row();
             ui.label("Buffer storage");
             ui.horizontal(|ui| {
@@ -697,7 +727,7 @@ impl SettingsEditor {
             });
             ui.end_row();
         });
-        Grid::new("replay-paths").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
+        form("replay-paths").show(ui, |ui| {
             self.path_row(ui, "Save clips to", PathField::ReplayOut);
             if self.cfg.replay.storage == ReplayStorage::Disk {
                 self.path_row(ui, "Disk buffer folder", PathField::ReplayBuffer);
@@ -706,19 +736,15 @@ impl SettingsEditor {
         let v = self.cfg.replay.video.effective();
         let mb = (v.bitrate_kbps as u64 + self.cfg.replay.audio.bitrate_kbps as u64) * self.cfg.replay.duration_secs as u64 / 8 / 1000;
         ui.label(
-            RichText::new(format!(
+            hint(format!(
                 "≈ {mb} MB {} used for the buffer at the configured bitrate.",
                 if self.cfg.replay.storage == ReplayStorage::Ram { "of RAM" } else { "of disk space" }
-            ))
-            .color(TEXT_DIM),
+            )),
         );
-        ui.separator();
-        ui.heading("Video");
+        section(ui, "Video");
         video_ui(ui, "replay-v", &mut self.cfg.replay.video, st);
-        ui.separator();
-        ui.heading("Audio");
+        section(ui, "Audio");
         audio_ui(ui, "replay-a", &mut self.cfg.replay.audio, &self.audio_sources);
-        ui.separator();
         self.fireshare_ui(ui);
     }
 
@@ -731,10 +757,9 @@ impl SettingsEditor {
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
             }
         }
-        ui.heading("FireShare");
+        section(ui, "FireShare");
         ui.label(
-            RichText::new("Upload clips to your own FireShare server and get a share link right away. Create an upload token in FireShare under Settings → Security → Upload Tokens – no password is stored.")
-                .color(TEXT_DIM),
+            hint("Upload clips to your own FireShare server and get a link to share. Create the token in FireShare under Settings → Security → Upload Tokens."),
         );
         let fs = &mut self.cfg.fireshare;
         ui.checkbox(&mut fs.enabled, "Enable FireShare");
@@ -742,13 +767,13 @@ impl SettingsEditor {
             return;
         }
         let mut test = false;
-        Grid::new("fireshare").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
+        form("fireshare").show(ui, |ui| {
             ui.label("Server URL");
-            ui.add(egui::TextEdit::singleline(&mut fs.url).hint_text("https://clips.example.com").desired_width(420.0));
+            ui.add(line_edit(&mut fs.url).hint_text("https://clips.example.com").desired_width(420.0));
             ui.end_row();
             ui.label("Upload token");
             ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut fs.token).password(!self.show_token).hint_text("fsk_…").desired_width(330.0));
+                ui.add(line_edit(&mut fs.token).password(!self.show_token).hint_text("fsk_…").desired_width(330.0));
                 if ui.button(if self.show_token { "Hide" } else { "Show" }).clicked() {
                     self.show_token = !self.show_token;
                 }
@@ -762,10 +787,10 @@ impl SettingsEditor {
                         ui.spinner();
                     }
                     (None, Some(Ok(user))) => {
-                        ui.label(RichText::new(format!("✓ Connected as {user}")).color(ACCENT));
+                        ui.label(RichText::new(format!("Connected as {user}")).color(palette().accent));
                     }
                     (None, Some(Err(e))) => {
-                        ui.label(RichText::new(e).color(RED));
+                        ui.label(RichText::new(e).color(palette().negative));
                     }
                     _ => {}
                 }
@@ -786,14 +811,12 @@ impl SettingsEditor {
             ui.end_row();
             if !fs.folder_per_game {
                 ui.label("Folder");
-                ui.add(egui::TextEdit::singleline(&mut fs.folder).hint_text("FireShare's default upload folder").desired_width(300.0));
+                ui.add(line_edit(&mut fs.folder).hint_text("FireShare's default upload folder").desired_width(300.0));
                 ui.end_row();
             }
         });
         ui.label(
-            RichText::new("MKV clips are converted to MP4 (lossless) for the upload. Whether the link is public depends on FireShare's privacy defaults.")
-                .small()
-                .color(TEXT_DIM),
+            hint("MKV clips are converted to MP4 (lossless) for the upload. Whether the link is public depends on FireShare's privacy defaults."),
         );
         if test {
             let cfg = fs.clone();
@@ -809,26 +832,19 @@ impl SettingsEditor {
     fn overlay_tab(&mut self, ui: &mut egui::Ui) {
         self.sync_web_preview(ui.ctx());
 
-        ui.heading("Overlay");
         ui.label(
-            RichText::new("Overlays are burned into your recordings and Instant Replay clips – they are not shown on your screen. Click a corner to configure it.")
-                .color(TEXT_DIM),
+            hint("Overlays become part of recordings and clips; you do not see them on your screen. Click a corner to set it up."),
         );
         ui.checkbox(&mut self.cfg.overlays.enabled, "Show overlays in recordings and clips");
         ui.add_space(6.0);
 
         // ---- 16:9 monitor with the four corners -------------------------------------------------
-        let mon_w = ui.available_width().min(620.0);
+        let mon_w = ui.available_width().min(560.0);
         let mon_h = mon_w * 9.0 / 16.0;
-        let (resp, painter) = ui.allocate_painter(egui::vec2(mon_w, mon_h + 26.0), egui::Sense::click());
-        let bezel = egui::Rect::from_min_size(resp.rect.min, egui::vec2(mon_w, mon_h));
-        let screen = bezel.shrink(8.0);
-        painter.rect_filled(bezel, 10.0, egui::Color32::from_rgb(0x0c, 0x0d, 0x10));
-        painter.rect_filled(screen, 4.0, egui::Color32::from_rgb(0x2a, 0x33, 0x44));
-        painter.text(screen.center(), egui::Align2::CENTER_CENTER, "Your recording", egui::FontId::proportional(16.0), egui::Color32::from_white_alpha(40));
-        // stand
-        let stand = egui::Rect::from_center_size(egui::pos2(bezel.center().x, bezel.max.y + 10.0), egui::vec2(mon_w * 0.18, 8.0));
-        painter.rect_filled(stand, 3.0, egui::Color32::from_rgb(0x0c, 0x0d, 0x10));
+        let (resp, painter) = ui.allocate_painter(egui::vec2(mon_w, mon_h), egui::Sense::click());
+        let screen = resp.rect;
+        painter.rect_filled(screen, 0.0, egui::Color32::from_gray(0x2c));
+        painter.text(screen.center(), egui::Align2::CENTER_CENTER, "Your video", egui::FontId::proportional(16.0), egui::Color32::from_white_alpha(40));
 
         self.ensure_input_preview(ui.ctx());
         self.ensure_controller_preview(ui.ctx());
@@ -851,7 +867,7 @@ impl SettingsEditor {
             let hovered = resp.hover_pos().is_some_and(|p| r.contains(p));
             if slot.kind == OverlayKind::None {
                 painter.rect_stroke(r, 6.0, egui::Stroke::new(1.5_f32, egui::Color32::from_white_alpha(if hovered { 140 } else { 60 })), egui::StrokeKind::Inside);
-                painter.text(r.center(), egui::Align2::CENTER_CENTER, "+ Add", egui::FontId::proportional(13.0), egui::Color32::from_white_alpha(140));
+                painter.text(r.center(), egui::Align2::CENTER_CENTER, "Add", egui::FontId::proportional(13.0), egui::Color32::from_white_alpha(140));
             } else {
                 let tint = egui::Color32::from_white_alpha(((if enabled { 255.0 } else { 110.0 }) * slot.opacity) as u8);
                 let textured = match slot.kind {
@@ -871,8 +887,8 @@ impl SettingsEditor {
                     None => {
                         painter.rect_filled(r, 6.0, egui::Color32::from_rgba_unmultiplied(20, 22, 28, 200));
                         let icon = match slot.kind {
-                            OverlayKind::Webcam => "📷 Webcam",
-                            OverlayKind::Website => "🌐 Website",
+                            OverlayKind::Webcam => "Webcam",
+                            OverlayKind::Website => "Website",
                             _ => slot.kind.label(),
                         };
                         painter.text(r.center(), egui::Align2::CENTER_CENTER, icon, egui::FontId::proportional(13.0), egui::Color32::WHITE);
@@ -880,7 +896,7 @@ impl SettingsEditor {
                 }
             }
             if selected {
-                painter.rect_stroke(r.expand(2.0), 7.0, egui::Stroke::new(2.0_f32, ACCENT), egui::StrokeKind::Outside);
+                painter.rect_stroke(r.expand(2.0), 7.0, egui::Stroke::new(2.0_f32, palette().accent), egui::StrokeKind::Outside);
             } else if hovered && slot.kind != OverlayKind::None {
                 painter.rect_stroke(r.expand(1.0), 7.0, egui::Stroke::new(1.0_f32, egui::Color32::from_white_alpha(160)), egui::StrokeKind::Outside);
             }
@@ -905,7 +921,7 @@ impl SettingsEditor {
         // ---- settings of the selected corner -------------------------------------------------
         ui.add_space(8.0);
         let corner = self.ov_sel;
-        ui.label(RichText::new(format!("{} corner", corner.label())).strong().size(16.0));
+        ui.label(bold(format!("{} corner", corner.label()), 16.0));
         let slot = self.cfg.overlays.slot_mut(corner);
         ui.horizontal(|ui| {
             for k in OverlayKind::ALL {
@@ -915,7 +931,7 @@ impl SettingsEditor {
         if slot.kind == OverlayKind::None {
             return;
         }
-        Grid::new("ov-common").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
+        form("ov-common").show(ui, |ui| {
             ui.label("Size");
             ui.add(Slider::new(&mut slot.size_percent, 2.0..=100.0).fixed_decimals(1).suffix(" % of the video width"));
             ui.end_row();
@@ -932,7 +948,7 @@ impl SettingsEditor {
         ui.add_space(6.0);
         match slot.kind {
             OverlayKind::Input => {
-                Grid::new("ov-input").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
+                form("ov-input").show(ui, |ui| {
                     ui.label("Keyboard");
                     ui.horizontal(|ui| {
                         ui.radio_value(&mut slot.input.layout, KeyboardLayout::Gaming, "Gaming (left half)");
@@ -940,7 +956,7 @@ impl SettingsEditor {
                     });
                     ui.end_row();
                     ui.label("Mouse");
-                    ui.checkbox(&mut slot.input.show_mouse, "Show the mouse (buttons, wheel, scrolling, side buttons)");
+                    ui.checkbox(&mut slot.input.show_mouse, "Show the mouse");
                     ui.end_row();
                     ui.label("Key labels");
                     ui.horizontal(|ui| {
@@ -952,18 +968,18 @@ impl SettingsEditor {
                 });
                 if !self.ov_access {
                     ui.add_space(6.0);
-                    egui::Frame::new().fill(egui::Color32::from_rgb(0x3a, 0x2a, 0x12)).corner_radius(6).inner_margin(10).show(ui, |ui| {
-                        ui.label(RichText::new("Keyboard & mouse access needed").strong().color(egui::Color32::from_rgb(0xff, 0xc0, 0x60)));
+                    egui::Frame::new().fill(palette().field).stroke(egui::Stroke::new(1.0_f32, palette().warning)).corner_radius(super::theme::RADIUS).inner_margin(10).show(ui, |ui| {
+                        ui.label(RichText::new("Keyboard & mouse access needed").strong());
                         ui.label("Wayland does not let apps see global key presses. The overlay reads your keyboard and mouse directly, which needs membership in the 'input' group. Run this once, then log out and back in:");
                         let mut cmd = "sudo usermod -aG input $USER".to_string();
-                        ui.add(egui::TextEdit::singleline(&mut cmd).code_editor().desired_width(320.0));
-                        ui.label(RichText::new("Note: every program you run can then read keyboard input. Rust Screen Recorder only uses the current key state for drawing and never stores it.").small().color(TEXT_DIM));
+                        ui.add(line_edit(&mut cmd).code_editor().desired_width(320.0));
+                        ui.label(hint("Note: every program you run can then read keyboard input. Rust Screen Recorder only uses the current key state for drawing and never stores it."));
                     });
                 }
             }
             OverlayKind::Webcam => {
                 let cams = crate::overlays::webcam::list();
-                Grid::new("ov-cam").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
+                form("ov-cam").show(ui, |ui| {
                     ui.label("Camera");
                     let cur = if slot.webcam.device.is_empty() {
                         "First camera".to_string()
@@ -978,19 +994,19 @@ impl SettingsEditor {
                     });
                     ui.end_row();
                     ui.label("Mirror");
-                    ui.checkbox(&mut slot.webcam.mirror, "Mirror the image (like a selfie view)");
+                    ui.checkbox(&mut slot.webcam.mirror, "Mirror the image");
                     ui.end_row();
                 });
                 if cams.is_empty() {
-                    ui.label(RichText::new("No webcam is connected right now.").color(RED));
+                    ui.label(RichText::new("No webcam is connected right now.").color(palette().negative));
                 }
             }
             OverlayKind::Website => {
                 let w = &mut slot.website;
                 let mut reload = false;
-                Grid::new("ov-web").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
+                form("ov-web").show(ui, |ui| {
                     ui.label("URL");
-                    ui.add(egui::TextEdit::singleline(&mut w.url).hint_text("https://… (alerts, chat, widgets)").desired_width(420.0));
+                    ui.add(line_edit(&mut w.url).hint_text("https://… (alerts, chat, widgets)").desired_width(420.0));
                     ui.end_row();
                     ui.label("Page size");
                     ui.horizontal(|ui| {
@@ -1033,21 +1049,21 @@ impl SettingsEditor {
                         let p = self.ov_web.as_ref().filter(|p| p.corner == corner);
                         let err = p.and_then(|p| p.error.lock().clone());
                         if w.url.trim().is_empty() {
-                            ui.label(RichText::new("Enter a URL to see the page.").color(TEXT_DIM));
+                            ui.label(hint("Enter a URL to see the page."));
                         } else if let Some(e) = err {
-                            ui.label(RichText::new(e).color(RED));
+                            ui.label(RichText::new(e).color(palette().negative));
                         } else if p.is_some_and(|p| p.tex.is_some()) && self.ov_web_want.is_none() {
-                            ui.label(RichText::new("● live").color(ACCENT));
+                            ui.label(RichText::new("Live").color(palette().accent));
                         } else {
                             ui.spinner();
-                            ui.label("loading…");
+                            ui.label("Loading");
                         }
                         reload = ui.add_enabled(p.is_some(), egui::Button::new("Reload page")).clicked();
                     });
                     ui.end_row();
                 });
                 if crate::overlays::web::find_browser().is_none() {
-                    ui.label(RichText::new("No Chromium-based browser found (Chromium, Chrome, Brave, Edge or Vivaldi is needed).").color(RED));
+                    ui.label(RichText::new("No Chromium-based browser found (Chromium, Chrome, Brave, Edge or Vivaldi is needed).").color(palette().negative));
                 }
                 if reload {
                     self.ov_web = None;
@@ -1055,7 +1071,7 @@ impl SettingsEditor {
                 self.website_editor(ui, corner);
             }
             OverlayKind::Controller => {
-                Grid::new("ov-pad").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
+                form("ov-pad").show(ui, |ui| {
                     ui.label("Controller");
                     ui.horizontal(|ui| {
                         ui.radio_value(&mut slot.controller.model, ControllerModel::Xbox, "Xbox");
@@ -1074,9 +1090,7 @@ impl SettingsEditor {
                     ui.end_row();
                 });
                 ui.label(
-                    RichText::new("Shows buttons, sticks and triggers of any connected controller. The model only changes the look – a PlayStation pad can be shown as an Xbox controller and the other way round.")
-                        .small()
-                        .color(TEXT_DIM),
+                    hint("Shows buttons, sticks and triggers of any connected controller. The model only changes the look – a PlayStation pad can be shown as an Xbox controller and the other way round."),
                 );
             }
             OverlayKind::None => {}
@@ -1180,9 +1194,7 @@ impl SettingsEditor {
         let Some((tex, size)) = self.ov_web.as_ref().filter(|p| p.corner == corner).and_then(|p| p.tex.clone()) else { return };
         ui.add_space(4.0);
         ui.label(
-            RichText::new("Drag on the page to cut out the visible part. Drag inside the frame to move it, drag its edges or corners to resize it.")
-                .small()
-                .color(TEXT_DIM),
+            hint("Drag on the page to cut out the visible part. Drag inside the frame to move it, drag its edges or corners to resize it."),
         );
         let (pw, ph) = (size[0] as f32, size[1] as f32);
         let disp_w = ui.available_width().min(760.0);
@@ -1255,11 +1267,11 @@ impl SettingsEditor {
             painter.rect_filled(egui::Rect::from_min_max(egui::pos2(r.min.x, cr.max.y), r.max), 0.0, dim);
             painter.rect_filled(egui::Rect::from_min_max(egui::pos2(r.min.x, cr.min.y), egui::pos2(cr.min.x, cr.max.y)), 0.0, dim);
             painter.rect_filled(egui::Rect::from_min_max(egui::pos2(cr.max.x, cr.min.y), egui::pos2(r.max.x, cr.max.y)), 0.0, dim);
-            painter.rect_stroke(cr, 0.0, egui::Stroke::new(2.0_f32, ACCENT), egui::StrokeKind::Outside);
+            painter.rect_stroke(cr, 0.0, egui::Stroke::new(2.0_f32, palette().accent), egui::StrokeKind::Outside);
             for (fx, fy) in [(0.0, 0.0), (0.5, 0.0), (1.0, 0.0), (0.0, 0.5), (1.0, 0.5), (0.0, 1.0), (0.5, 1.0), (1.0, 1.0)] {
                 let c = egui::pos2(cr.min.x + cr.width() * fx, cr.min.y + cr.height() * fy);
                 let h = egui::Rect::from_center_size(c, egui::vec2(8.0, 8.0));
-                painter.rect_filled(h, 2.0, ACCENT);
+                painter.rect_filled(h, 2.0, palette().accent);
                 painter.rect_stroke(h, 2.0, egui::Stroke::new(1.0_f32, egui::Color32::BLACK), egui::StrokeKind::Outside);
             }
             let label = format!("{} × {} px", w.crop_w, w.crop_h);
@@ -1287,22 +1299,19 @@ impl SettingsEditor {
 
     fn recording_tab(&mut self, ui: &mut egui::Ui, st: Option<&Status>) {
         ui.add_space(2.0);
-        Grid::new("rec-paths").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
+        form("rec-paths").show(ui, |ui| {
             self.path_row(ui, "Save recordings to", PathField::RecordingOut);
         });
-        ui.separator();
-        ui.heading("Video");
+        section(ui, "Video");
         video_ui(ui, "rec-v", &mut self.cfg.recording.video, st);
-        ui.separator();
-        ui.heading("Audio");
+        section(ui, "Audio");
         audio_ui(ui, "rec-a", &mut self.cfg.recording.audio, &self.audio_sources);
     }
 
     fn hotkeys_tab(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Hotkeys");
-        ui.label(RichText::new("Global shortcuts are registered with KDE's shortcut service and work inside games.").color(TEXT_DIM));
+        ui.label(hint("These work everywhere, also inside games."));
         ui.add_space(6.0);
-        Grid::new("hk").num_columns(3).spacing([16.0, 10.0]).show(ui, |ui| {
+        Grid::new("hk").num_columns(3).min_col_width(LABEL_W).spacing([16.0, 10.0]).show(ui, |ui| {
             for (field, label) in [
                 (KeyField::Overlay, "Show / hide overlay"),
                 (KeyField::Save, "Save instant replay"),
@@ -1316,7 +1325,7 @@ impl SettingsEditor {
                     KeyField::Replay => &mut self.cfg.hotkeys.toggle_replay,
                     KeyField::Record => &mut self.cfg.hotkeys.toggle_recording,
                 };
-                ui.add(egui::TextEdit::singleline(v).desired_width(200.0));
+                ui.add_sized([200.0, 26.0], line_edit(v));
                 let valid = crate::hotkeys::parse_key(v).is_ok();
                 ui.horizontal(|ui| {
                     let rec = self.capture_key == Some(field);
@@ -1327,24 +1336,21 @@ impl SettingsEditor {
                         v.clear();
                     }
                     if !valid {
-                        ui.label(RichText::new("invalid").color(RED));
+                        ui.label(RichText::new("invalid").color(palette().negative));
                     }
                 });
                 ui.end_row();
             }
         });
-        ui.add_space(12.0);
-        ui.label(RichText::new("Command line alternatives (e.g. for custom shortcuts):").strong());
+        section(ui, "Command line");
         for c in ["save-replay", "toggle-replay", "toggle-recording", "toggle-overlay"] {
             ui.monospace(format!("rust-screen-recorder ctl {c}"));
         }
     }
 
     fn games_tab(&mut self, ui: &mut egui::Ui, st: Option<&Status>) {
-        ui.heading("Games");
-        ui.add_space(6.0);
         let gs = &mut self.cfg.games;
-        Grid::new("games").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
+        form("games").show(ui, |ui| {
             ui.label("Folders");
             ui.checkbox(&mut gs.folder_per_game, "Save clips in a folder named after the game");
             ui.end_row();
@@ -1363,29 +1369,27 @@ impl SettingsEditor {
             ui.end_row();
         });
         ui.label(
-            RichText::new("Games are detected through Steam, Lutris, Heroic, Faugus, Bottles and umu/Proton. Their names come from the launcher's library.")
-                .color(TEXT_DIM),
+            hint("Games are detected through Steam, Lutris, Heroic, Faugus, Bottles and umu/Proton. Their names come from the launcher's library."),
         );
         ui.add_space(8.0);
         ui.columns(2, |cols| {
-            cols[0].label(RichText::new("Launcher blocklist (never recorded)").strong());
-            cols[0].label(RichText::new("One per line. Exact exe name, or *text to match a part of the name.").small().color(TEXT_DIM));
+            cols[0].label(RichText::new("Never treat as a game").strong());
+            cols[0].label(hint("One exe name per line; *text matches a part of it."));
             let mut text = gs.launcher_blocklist.join("\n");
-            if cols[0].add(egui::TextEdit::multiline(&mut text).desired_rows(12).code_editor()).changed() {
+            if name_list(&mut cols[0], "blocklist", &mut text) {
                 gs.launcher_blocklist = text.lines().map(|s| s.to_string()).collect();
             }
-            if cols[0].button("Reset to defaults").clicked() {
+            if cols[0].horizontal(|ui| ui.button("Reset to defaults").clicked()).inner {
                 gs.launcher_blocklist = crate::games::DEFAULT_LAUNCHER_BLOCKLIST.iter().map(|s| s.to_string()).collect();
             }
-            cols[1].label(RichText::new("Extra games (always treated as a game)").strong());
-            cols[1].label(RichText::new("One exe name per line, e.g. minecraft-launcher-less-game.").small().color(TEXT_DIM));
+            cols[1].label(RichText::new("Always treat as a game").strong());
+            cols[1].label(hint("One exe name per line."));
             let mut text = gs.extra_games.join("\n");
-            if cols[1].add(egui::TextEdit::multiline(&mut text).desired_rows(12).code_editor()).changed() {
+            if name_list(&mut cols[1], "extra-games", &mut text) {
                 gs.extra_games = text.lines().map(|s| s.to_string()).collect();
             }
         });
-        ui.separator();
-        ui.label(RichText::new("Open windows").strong());
+        section(ui, "Open windows");
         if let Some(st) = st {
             Grid::new("wins").num_columns(3).striped(true).spacing([16.0, 6.0]).show(ui, |ui| {
                 ui.label(RichText::new("Window").strong());
@@ -1396,8 +1400,8 @@ impl SettingsEditor {
                     ui.label(&w.caption);
                     ui.label(format!("{}×{}", w.w, w.h));
                     match crate::games::detect(w, &self.cfg.games) {
-                        Some(g) => ui.label(RichText::new(format!("🎮 {} ({})", g.name, g.source)).color(ACCENT)),
-                        None => ui.label(RichText::new("—").color(TEXT_DIM)),
+                        Some(g) => ui.label(RichText::new(format!("{} ({})", g.name, g.source)).color(palette().accent)),
+                        None => ui.label(hint("—")),
                     };
                     ui.end_row();
                 }
@@ -1406,33 +1410,32 @@ impl SettingsEditor {
     }
 
     fn status_tab(&mut self, ui: &mut egui::Ui, st: Option<&Status>) {
-        ui.heading("Status");
         let Some(st) = st else {
-            ui.label(RichText::new("The daemon is not running.").color(RED));
+            ui.label(RichText::new("The daemon is not running.").color(palette().negative));
             return;
         };
-        Grid::new("status").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
+        form("status").show(ui, |ui| {
             ui.label("Version");
             ui.label(format!("v{}", crate::updater::CURRENT));
             ui.end_row();
             ui.label("KWin screencast");
             if st.screencast_available {
-                ui.label(RichText::new("available (portal-free)").color(ACCENT));
+                ui.label(RichText::new("Available").color(palette().accent));
             } else {
-                ui.label(RichText::new("not granted – restart the app once").color(RED));
+                ui.label(RichText::new("Not granted. Restart the app once.").color(palette().negative));
             }
             ui.end_row();
             ui.label("Target");
             ui.label(&st.target);
             ui.end_row();
             ui.label("Video path");
-            ui.label(if st.video_path.is_empty() { "idle" } else { &st.video_path });
+            ui.label(if st.video_path.is_empty() { "Idle" } else { &st.video_path });
             ui.end_row();
             ui.label("Instant replay");
-            ui.label(if st.replay_active { "on" } else { "off" });
+            ui.label(if st.replay_active { "On" } else { "Off" });
             ui.end_row();
             ui.label("Recording");
-            ui.label(if st.recording_active { fmt_duration(st.recording_secs) } else { "no".into() });
+            ui.label(if st.recording_active { fmt_duration(st.recording_secs) } else { "Off".into() });
             ui.end_row();
             ui.label("Last message");
             ui.label(&st.last_message);
@@ -1441,20 +1444,8 @@ impl SettingsEditor {
             ui.label(&st.last_saved);
             ui.end_row();
         });
-        ui.horizontal(|ui| {
-            if ui.button(if st.replay_active { "Stop instant replay" } else { "Start instant replay" }).clicked() {
-                send_async(Request::ToggleReplay);
-            }
-            if ui.add_enabled(st.replay_active, egui::Button::new("Save replay")).clicked() {
-                send_async(Request::SaveReplay);
-            }
-            if ui.button(if st.recording_active { "Stop recording" } else { "Start recording" }).clicked() {
-                send_async(Request::ToggleRecording);
-            }
-        });
-        ui.separator();
-        ui.label(RichText::new("Working encoders on this system").strong());
-        Grid::new("enc").num_columns(2).striped(true).show(ui, |ui| {
+        section(ui, "Working encoders on this system");
+        form("enc").show(ui, |ui| {
             for codec in Codec::ALL {
                 ui.label(codec.label());
                 let list: Vec<&str> = st
@@ -1476,7 +1467,7 @@ impl SettingsEditor {
             }
         });
         ui.add_space(6.0);
-        ui.label(RichText::new(format!("FFmpeg logs: {}", crate::session::log_dir().display())).color(TEXT_DIM));
+        ui.label(hint(format!("FFmpeg logs: {}", crate::session::log_dir().display())));
     }
 }
 

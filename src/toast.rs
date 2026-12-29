@@ -86,14 +86,18 @@ pub(crate) struct Fonts {
     pub regular: FontVec,
 }
 
+/// Contents of the font file fontconfig picks for `pattern`.
+pub(crate) fn font_file(pattern: &str) -> Result<Vec<u8>> {
+    let out = std::process::Command::new("fc-match").args(["-f", "%{file}", pattern]).output()?;
+    let path = String::from_utf8_lossy(&out.stdout).to_string();
+    let data = std::fs::read(path.trim()).map_err(|e| anyhow!("font {pattern}: {e}"))?;
+    FontVec::try_from_vec(data.clone()).map_err(|_| anyhow!("invalid font for {pattern}"))?;
+    Ok(data)
+}
+
 impl Fonts {
     pub fn load() -> Result<Fonts> {
-        let find = |pattern: &str| -> Result<FontVec> {
-            let out = std::process::Command::new("fc-match").args(["-f", "%{file}", pattern]).output()?;
-            let path = String::from_utf8_lossy(&out.stdout).to_string();
-            let data = std::fs::read(path.trim()).map_err(|e| anyhow!("font {pattern}: {e}"))?;
-            FontVec::try_from_vec(data).map_err(|_| anyhow!("invalid font for {pattern}"))
-        };
+        let find = |pattern: &str| -> Result<FontVec> { FontVec::try_from_vec(font_file(pattern)?).map_err(|e| anyhow!("{e}")) };
         Ok(Fonts { bold: find("sans-serif:bold")?, regular: find("sans-serif")? })
     }
 }

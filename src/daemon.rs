@@ -1086,7 +1086,7 @@ impl Daemon {
         let progress = Arc::new(crate::fireshare::Progress::default());
         self.upload = Some(UploadJob { name: name.clone(), progress: progress.clone() });
 
-        // Toasts only at start and end; live progress is shown in the overlay's Replay tile.
+        // Toasts only at start and end; live progress is shown in the overlay.
         self.notify(ToastKind::Upload, "Uploading to FireShare…", &name).await;
 
         let cfg = self.cfg.fireshare.clone();

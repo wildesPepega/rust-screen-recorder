@@ -9,7 +9,7 @@ ShadowPlay-style instant replay, recording and game capture for **KDE Plasma 6 (
 | | |
 |---|---|
 | ![Instant Replay settings](docs/screenshots/settings-replay.png) **Instant Replay settings** | ![Recording settings](docs/screenshots/settings-recording.png) **Recording settings** |
-| ![Video overlays](docs/screenshots/settings-overlay.png) **Video overlays** | ![General](docs/screenshots/settings-general.png) **Global Settings → General** |
+| ![Video overlays](docs/screenshots/settings-overlay.png) **Video overlays** | ![General](docs/screenshots/settings-general.png) **General** |
 | ![Hotkeys](docs/screenshots/settings-hotkeys.png) **Hotkeys** | ![Games](docs/screenshots/settings-games.png) **Games** |
 | ![Status](docs/screenshots/settings-status.png) **Status** | |
 
@@ -60,10 +60,10 @@ ShadowPlay-style instant replay, recording and game capture for **KDE Plasma 6 (
   - The upload is chunked (8 MB), so it also works behind proxies with body limits; MKV is
     remuxed losslessly to MP4.
   - A toast when an upload starts and one when it finishes (with the link). Live progress is
-    shown as a progress bar in the overlay's Replay tile; the CLI shows a text progress bar.
+    shown on the overlay's Capture page; the CLI shows a text progress bar.
     Several clips are queued and uploaded one after another.
-  - In the overlay: *Upload last clip* / *Copy link*. CLI: `rust-screen-recorder upload <file> [game]`.
-- **Video overlays** (*Global Settings → Overlay*): a 16:9 monitor preview with one slot per
+  - In the overlay: *Upload* / *Copy link* next to the last saved video. CLI: `rust-screen-recorder upload <file> [game]`.
+- **Video overlays** (*Video overlays* page): a 16:9 monitor preview with one slot per
   corner. Overlays are burned into recordings and clips, composited on the GPU in the zero-copy
   path and in software on the CPU path. Size, opacity and edge distance are set per corner.
   - **Keyboard & mouse:** the whole keyboard or the gaming half (Esc–5/T/G/B, modifiers,
@@ -85,10 +85,9 @@ ShadowPlay-style instant replay, recording and game capture for **KDE Plasma 6 (
   fullscreen games, never take focus and let clicks through, and always appear on the primary
   monitor (top right).
 - **Overlay** (Alt+Z) is the whole UI; there is no separate settings window. Every setting exists
-  in exactly one place: the Replay and Recording tiles have ⚙ for their own settings, the
-  Capture tile holds the capture mode, and **⚙ Global Settings** (top right) holds General
-  (monitor, region, cursor, notifications, GPU, autostart), Hotkeys, Games and Status.
-  Opening it dims the screen at once while the UI slides in. You never have to leave the game.
+  in exactly one place. The *Capture* page has the controls (save a clip, record, choose the source,
+  last saved video); the other pages hold the settings. Colours and font follow the Plasma colour
+  scheme, light or dark. You never have to leave the game.
   Tray icon, desktop notifications and global hotkeys via KGlobalAccel; the hotkeys work while
   a game has focus.
 
@@ -122,7 +121,7 @@ curl -fsSL https://raw.githubusercontent.com/wildesPepega/rust-screen-recorder/m
 
 **Automatic updates:** at every start the recorder checks GitHub for a new release, verifies it,
 installs it and restarts itself – before anything is captured, so no replay is lost. A toast
-tells you about the new version. You can turn this off in *Global Settings → General → Updates*,
+tells you about the new version. You can turn this off in *General → Updates*,
 or update by hand with `rust-screen-recorder update`. Development builds (run from `target/`) and
 read-only installs (e.g. a distribution package in `/usr/bin`) are never overwritten; they only
 get a notice.
@@ -162,7 +161,7 @@ install -Dm755 target/portable/build/release/rust-screen-recorder ~/.local/bin/r
 ```
 
 Automatic updates replace this build as soon as a newer release exists. To keep your own build,
-turn them off in *Global Settings → General → Updates*.
+turn them off in *General → Updates*.
 
 ### With the FFmpeg of your system
 
