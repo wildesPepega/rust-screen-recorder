@@ -7,10 +7,10 @@
 use crate::capture::{Frame, FrameData, Source};
 use crate::config::{AudioSettings, Backend, Codec, Container, ReplayStorage, VideoParams};
 use crate::encoders::{self, RawInput};
+use crate::nut::{Epoch, NutWriter, PipeQueue};
 use anyhow::{anyhow, Context, Result};
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -25,6 +25,7 @@ pub struct EncoderSession {
     stop: Arc<AtomicBool>,
     writer: Option<std::thread::JoinHandle<()>>,
     pub started: Instant,
+    epoch: Epoch,
     pub codec: Codec,
     pub container: Container,
     pub gpu: bool,
@@ -64,7 +65,6 @@ impl EncoderSession {
             .ok_or_else(|| anyhow!("no working encoder for {:?} on this system", video.codec))?;
         let container = encoders::effective_container(video.codec, video.container);
         let gpu = first.is_gpu() && backend == Backend::Vaapi;
-        let fps = video.fps.max(1).to_string();
         let (ain, n_audio) = encoders::audio_input_args(audio);
 
         let mut cmd = encoders::ffmpeg_cmd();
@@ -76,17 +76,13 @@ impl EncoderSession {
             height: base_h & !1,
         };
         if gpu {
-            // Already-encoded video arrives as NUT; FFmpeg only adds audio and muxes.
+            // The video is already encoded; FFmpeg only adds audio and muxes.
             cmd.args(["-f", "nut", "-i", "pipe:0"]);
             cmd.args(ain);
             cmd.args(["-map", "0:v", "-c:v", "copy"]);
         } else {
             cmd.args(encoders::hw_init_args(backend));
-            let size = format!("{}x{}", input.width, input.height);
-            cmd.args([
-                "-f", "rawvideo", "-pix_fmt", input.pix_fmt, "-video_size", &size, "-framerate", &fps,
-                "-use_wallclock_as_timestamps", "1", "-i", "pipe:0",
-            ]);
+            cmd.args(["-f", "nut", "-i", "pipe:0"]);
             cmd.args(ain);
             cmd.args(encoders::video_args(video, backend, input)?);
         }
@@ -127,14 +123,18 @@ impl EncoderSession {
         let stop = Arc::new(AtomicBool::new(false));
         let st2 = stop.clone();
         let fps_n = video.fps.max(1);
+        // Enough for the time FFmpeg needs to open the audio devices.
+        let frame_bytes = (input.width * input.height * 4) as usize;
+        let pipe = PipeQueue::new(stdin, if gpu { 32 << 20 } else { frame_bytes * 16 })?;
+        let epoch = Epoch::now();
         let writer = if gpu {
             let (ow, oh) = encoders::output_size(base_w, base_h, video.width, video.height);
-            let enc = crate::gpu::GpuEncoder::new(video, ow, oh, Box::new(stdin), overlays);
-            std::thread::Builder::new().name(format!("gpu-enc-{name}")).spawn(move || gpu_loop(enc, src, fps_n, st2))?
+            let enc = crate::gpu::GpuEncoder::new(video, ow, oh, pipe, epoch, overlays);
+            std::thread::Builder::new().name(format!("gpu-enc-{name}")).spawn(move || gpu_loop(enc, src, fps_n, epoch, st2))?
         } else {
             std::thread::Builder::new()
                 .name(format!("writer-{name}"))
-                .spawn(move || writer_loop(stdin, src, input, fps_n, st2, overlays))?
+                .spawn(move || writer_loop(pipe, src, input, fps_n, epoch, st2, overlays))?
         };
 
         Ok(EncoderSession {
@@ -142,6 +142,7 @@ impl EncoderSession {
             stop,
             writer: Some(writer),
             started: Instant::now(),
+            epoch,
             codec: video.codec,
             container,
             gpu,
@@ -153,11 +154,19 @@ impl EncoderSession {
         matches!(self.child.try_wait(), Ok(None))
     }
 
+    /// Video and audio follow different clocks after the system was suspended or its time was
+    /// set. Only a new session brings them back together.
+    pub fn clock_jumped(&self) -> bool {
+        self.epoch.drift() > 0.2
+    }
+
     /// Gracefully finish the file.
     pub fn stop(mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        if let Some(w) = self.writer.take() {
-            let _ = w.join();
+        // Normally done at once. FFmpeg does not read on while an audio device delivers nothing.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while self.writer.as_ref().is_some_and(|w| !w.is_finished()) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
         }
         unsafe {
             libc::kill(self.child.id() as i32, libc::SIGINT);
@@ -173,6 +182,9 @@ impl EncoderSession {
                     break;
                 }
             }
+        }
+        if let Some(w) = self.writer.take() {
+            let _ = w.join();
         }
     }
 }
@@ -208,8 +220,8 @@ impl Pacer {
 /// Fixed-rate pacing: always emit `fps` frames per second, repeating the latest frame. When the
 /// source is closed or being swapped, the last frame is repeated until new frames arrive.
 /// The callback gets the frame and its timestamp in units of 1/fps.
-fn pace(fps: u32, stop: &AtomicBool, src: &Source, mut f: impl FnMut(&Arc<Frame>, i64) -> bool) {
-    let mut pacer = Pacer::new(fps, Instant::now());
+fn pace(fps: u32, epoch: Epoch, stop: &AtomicBool, src: &Source, mut f: impl FnMut(&Arc<Frame>, i64) -> bool) {
+    let mut pacer = Pacer::new(fps, epoch.mono);
     let mut last: Option<Arc<Frame>> = None;
     while !stop.load(Ordering::SeqCst) {
         if let Some(fr) = src.get().latest() {
@@ -227,9 +239,9 @@ fn pace(fps: u32, stop: &AtomicBool, src: &Source, mut f: impl FnMut(&Arc<Frame>
     }
 }
 
-fn gpu_loop(mut enc: crate::gpu::GpuEncoder, src: Arc<Source>, fps: u32, stop: Arc<AtomicBool>) {
+fn gpu_loop(mut enc: crate::gpu::GpuEncoder, src: Arc<Source>, fps: u32, epoch: Epoch, stop: Arc<AtomicBool>) {
     let mut errors = 0;
-    pace(fps, &stop, &src, |frame, pts| {
+    pace(fps, epoch, &stop, &src, |frame, pts| {
         let FrameData::Gpu(hw) = &frame.data else { return true };
         let r = enc.encode(hw, pts);
         match r {
@@ -248,17 +260,22 @@ fn gpu_loop(mut enc: crate::gpu::GpuEncoder, src: Arc<Source>, fps: u32, stop: A
 }
 
 fn writer_loop(
-    mut stdin: ChildStdin,
+    pipe: PipeQueue,
     src: Arc<Source>,
     input: RawInput,
     fps: u32,
+    epoch: Epoch,
     stop: Arc<AtomicBool>,
     overlays: Option<Arc<crate::overlays::OverlayHub>>,
 ) {
+    let mut out = match NutWriter::raw(pipe, input.pix_fmt, input.width, input.height, fps, epoch) {
+        Ok(o) => o,
+        Err(e) => return log::error!("{e:#}"),
+    };
     let mut scratch: Vec<u8> = Vec::new();
     let mut composed: Vec<u8> = Vec::new();
     let mut last_nv12: Vec<u8> = Vec::new();
-    pace(fps, &stop, &src, |frame, _| {
+    pace(fps, epoch, &stop, &src, |frame, tick| {
         let buf: &[u8] = match &frame.data {
             FrameData::Cpu(data) => {
                 let base: &[u8] = if frame.width == input.width && frame.height == input.height {
@@ -294,9 +311,9 @@ fn writer_loop(
                 &last_nv12
             }
         };
-        stdin.write_all(buf).is_ok()
+        out.write_raw(buf, tick).is_ok()
     });
-    drop(stdin);
+    out.finish();
 }
 
 /// Nearest-neighbour letterbox for NV12 frames.

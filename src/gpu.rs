@@ -8,9 +8,9 @@
 
 use crate::config::{Codec, RateControl, VideoParams};
 use crate::ffi::*;
+use crate::nut::{Epoch, NutWriter, PipeQueue};
 use anyhow::{anyhow, bail, Result};
 use std::ffi::{CStr, CString};
-use std::io::Write;
 use std::os::raw::{c_int, c_void};
 use std::ptr;
 
@@ -27,7 +27,7 @@ pub fn err_str(e: c_int) -> String {
     }
 }
 
-fn check(r: c_int, what: &str) -> Result<c_int> {
+pub(crate) fn check(r: c_int, what: &str) -> Result<c_int> {
     if r < 0 {
         Err(anyhow!("{what}: {}", err_str(r)))
     } else {
@@ -35,7 +35,7 @@ fn check(r: c_int, what: &str) -> Result<c_int> {
     }
 }
 
-fn cstr(s: &str) -> CString {
+pub(crate) fn cstr(s: &str) -> CString {
     CString::new(s).unwrap()
 }
 
@@ -472,11 +472,13 @@ pub struct GpuEncoder {
     /// Uploaded overlay surfaces, by corner: (content version, surface).
     ov_cache: std::collections::HashMap<crate::config::Corner, (u64, OverlaySurface)>,
     enc: *mut AVCodecContext,
-    oc: *mut AVFormatContext,
-    stream: *mut AVStream,
     pkt: *mut AVPacket,
-    sink: Box<Box<dyn Write + Send>>,
-    header_written: bool,
+    /// Until the encoder is open; then `out` owns it.
+    pipe: Option<PipeQueue>,
+    out: Option<NutWriter>,
+    epoch: Epoch,
+    /// `pts` of the newest keyframe.
+    last_key: Option<i64>,
 }
 
 unsafe impl Send for GpuEncoder {}
@@ -561,14 +563,6 @@ unsafe fn upload_bgra(like: *mut AVBufferRef, img: &crate::overlays::Image, reus
     Ok(OverlaySurface { frames, frame: HwFrame(hw), w: img.w, h: img.h })
 }
 
-unsafe extern "C" fn write_cb(opaque: *mut c_void, buf: *const u8, size: c_int) -> c_int {
-    let w = &mut *(opaque as *mut Box<dyn Write + Send>);
-    match w.write_all(std::slice::from_raw_parts(buf, size as usize)) {
-        Ok(()) => size,
-        Err(_) => -(libc::EPIPE),
-    }
-}
-
 pub fn vaapi_encoder_name(c: Codec) -> &'static str {
     match c {
         Codec::H264 => "h264_vaapi",
@@ -583,7 +577,8 @@ impl GpuEncoder {
         params: &VideoParams,
         out_w: u32,
         out_h: u32,
-        sink: Box<dyn Write + Send>,
+        pipe: PipeQueue,
+        epoch: Epoch,
         overlays: Option<std::sync::Arc<crate::overlays::OverlayHub>>,
     ) -> GpuEncoder {
         GpuEncoder {
@@ -596,11 +591,11 @@ impl GpuEncoder {
             overlays,
             ov_cache: Default::default(),
             enc: ptr::null_mut(),
-            oc: ptr::null_mut(),
-            stream: ptr::null_mut(),
             pkt: unsafe { av_packet_alloc() },
-            sink: Box::new(sink),
-            header_written: false,
+            pipe: Some(pipe),
+            out: None,
+            epoch,
+            last_key: None,
         }
     }
 
@@ -650,27 +645,12 @@ impl GpuEncoder {
             av_opt_set(enc as *mut c_void, cstr("profile").as_ptr(), cstr("main10").as_ptr(), 1);
         }
 
-        // NUT muxer writing into the pipe to the FFmpeg child.
-        let mut oc = ptr::null_mut();
-        check(avformat_alloc_output_context2(&mut oc, ptr::null(), cstr("nut").as_ptr(), ptr::null()), "nut muxer")?;
-        self.oc = oc;
-        if (*(*oc).oformat).flags & AVFMT_GLOBALHEADER as c_int != 0 {
-            (*enc).flags |= AV_CODEC_FLAG_GLOBAL_HEADER as c_int;
-        }
+        (*enc).flags |= AV_CODEC_FLAG_GLOBAL_HEADER as c_int; // NUT stores the headers once, up front
         check(avcodec_open2(enc, codec, ptr::null_mut()), &format!("open {name}"))?;
-
-        let bufsize = 1 << 16;
-        let buf = av_malloc(bufsize) as *mut u8;
-        let opaque = &mut *self.sink as *mut Box<dyn Write + Send> as *mut c_void;
-        let pb = avio_alloc_context(buf, bufsize as c_int, 1, opaque, None, Some(write_cb), None);
-        (*oc).pb = pb;
-        (*oc).flags |= AVFMT_FLAG_CUSTOM_IO as c_int;
-        let st = avformat_new_stream(oc, ptr::null());
-        check(avcodec_parameters_from_context((*st).codecpar, enc), "codec parameters")?;
-        (*st).time_base = (*enc).time_base;
-        self.stream = st;
-        check(avformat_write_header(oc, ptr::null_mut()), "write header")?;
-        self.header_written = true;
+        let Some(pipe) = self.pipe.take() else { bail!("the encoder was already opened") };
+        self.out = Some(NutWriter::new(pipe, fps as u32, self.epoch, |par| {
+            check(avcodec_parameters_from_context(par, enc), "codec parameters").map(|_| ())
+        })?);
         log::info!("GPU encoder {name} {}x{} @ {fps} fps (zero-copy)", self.out_w, self.out_h);
         Ok(())
     }
@@ -682,9 +662,9 @@ impl GpuEncoder {
                 return Ok(());
             }
             check(r, "encode")?;
-            av_packet_rescale_ts(self.pkt, (*self.enc).time_base, (*self.stream).time_base);
-            (*self.pkt).stream_index = 0;
-            check(av_interleaved_write_frame(self.oc, self.pkt), "write packet")?;
+            let r = self.out.as_mut().map_or(Ok(()), |o| o.write(self.pkt));
+            av_packet_unref(self.pkt);
+            r?;
         }
     }
 
@@ -826,6 +806,12 @@ impl GpuEncoder {
                         return Err(e);
                     }
                 }
+                // The encoder counts frames. Replay segments need their keyframes on time, also
+                // when frames were skipped.
+                if self.last_key.is_none_or(|k| pts - k >= (*self.enc).gop_size as i64) {
+                    (*out).pict_type = AVPictureType::AV_PICTURE_TYPE_I;
+                    self.last_key = Some(pts);
+                }
                 let r = avcodec_send_frame(self.enc, out);
                 av_frame_free(&mut out);
                 check(r, "send frame")?;
@@ -841,10 +827,9 @@ impl GpuEncoder {
                 avcodec_send_frame(self.enc, ptr::null());
                 let _ = self.drain();
             }
-            if self.header_written {
-                av_write_trailer(self.oc);
-                avio_flush((*self.oc).pb);
-            }
+        }
+        if let Some(out) = &mut self.out {
+            out.finish();
         }
     }
 }
@@ -854,15 +839,45 @@ impl Drop for GpuEncoder {
         self.graph = None;
         self.bg = None;
         unsafe {
-            if !self.oc.is_null() {
-                if !(*self.oc).pb.is_null() {
-                    av_freep(&mut (*(*self.oc).pb).buffer as *mut *mut u8 as *mut c_void);
-                    avio_context_free(&mut (*self.oc).pb);
-                }
-                avformat_free_context(self.oc);
-            }
             avcodec_free_context(&mut self.enc);
             av_packet_free(&mut self.pkt);
         }
+    }
+}
+
+/// Noisy NV12 surface of the given brightness (noise keeps the bitrate realistic).
+#[cfg(test)]
+pub fn test_frame(w: u32, h: u32, luma: u8, seed: u32) -> Result<HwFrame> {
+    let (va, _) = shared_devices()?;
+    unsafe {
+        let mut fr = av_hwframe_ctx_alloc(va);
+        let fc = (*fr).data as *mut AVHWFramesContext;
+        (*fc).format = AVPixelFormat::AV_PIX_FMT_VAAPI;
+        (*fc).sw_format = AVPixelFormat::AV_PIX_FMT_NV12;
+        (*fc).width = w as c_int;
+        (*fc).height = h as c_int;
+        check(av_hwframe_ctx_init(fr), "test frames ctx")?;
+        let hw = HwFrame(black_surface(fr, w, h, false)?);
+        av_buffer_unref(&mut fr);
+        let mut sw = av_frame_alloc();
+        (*sw).format = AVPixelFormat::AV_PIX_FMT_NV12 as c_int;
+        (*sw).width = w as c_int;
+        (*sw).height = h as c_int;
+        check(av_frame_get_buffer(sw, 0), "test buffer")?;
+        let mut x = seed | 1;
+        for plane in 0..2 {
+            let rows = if plane == 0 { h } else { h / 2 } as usize;
+            let len = (*sw).linesize[plane] as usize * rows;
+            for b in std::slice::from_raw_parts_mut((*sw).data[plane], len) {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                *b = if plane == 0 { luma + (x % 24) as u8 } else { 128 };
+            }
+        }
+        let r = av_hwframe_transfer_data(hw.0, sw, 0);
+        av_frame_free(&mut sw);
+        check(r, "test upload")?;
+        Ok(hw)
     }
 }

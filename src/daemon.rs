@@ -1003,6 +1003,17 @@ impl Daemon {
             }
             self.release_unused();
         }
+        if self.replay.as_ref().is_some_and(|r| r.session.enc.clock_jumped()) {
+            log::warn!("the system clock jumped, restarting the replay buffer");
+            self.stop_replay();
+            if let Err(e) = self.start_replay() {
+                log::error!("{e:#}");
+                self.notify(ToastKind::Error, "Instant Replay stopped", &format!("{e:#}")).await;
+            }
+        }
+        if self.recording.as_ref().is_some_and(|r| r.enc.clock_jumped()) {
+            self.finish_recording("The system clock changed").await;
+        }
         if let Some(r) = &mut self.replay {
             if !r.session.enc.alive() {
                 log::error!("replay encoder exited – see {}", session::log_dir().join("ffmpeg-replay.log").display());

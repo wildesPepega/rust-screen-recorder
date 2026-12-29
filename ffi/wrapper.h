@@ -1,3 +1,4 @@
+#include <libavutil/pixdesc.h>
 #include <libavutil/avutil.h>
 #include <libavutil/opt.h>
 #include <libavutil/hwcontext.h>

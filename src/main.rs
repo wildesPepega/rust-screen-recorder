@@ -1,6 +1,8 @@
 //! rust-screen-recorder – ShadowPlay-style instant replay & recording for KDE Plasma (Wayland).
 
 mod audio;
+#[cfg(test)]
+mod av_sync_test;
 mod capture;
 mod config;
 mod daemon;
@@ -14,6 +16,7 @@ mod hotkeys;
 mod install;
 mod ipc;
 mod kwin;
+mod nut;
 mod overlays;
 mod session;
 mod toast;

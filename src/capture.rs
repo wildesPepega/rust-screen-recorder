@@ -66,8 +66,8 @@ impl FrameSlot {
     pub fn latest(&self) -> Option<Arc<Frame>> {
         self.latest.lock().clone()
     }
-    fn put(&self, f: Frame) {
-        *self.latest.lock() = Some(Arc::new(f));
+    pub(crate) fn put(&self, f: impl Into<Arc<Frame>>) {
+        *self.latest.lock() = Some(f.into());
         self.frames.fetch_add(1, Ordering::Relaxed);
         self.cond.notify_all();
     }

@@ -150,6 +150,8 @@ pub fn video_args(p: &VideoParams, backend: Backend, input: RawInput) -> anyhow:
     let fps = p.fps.max(1);
     let gop = ((fps as f32 * p.keyframe_interval_secs.max(0.25)).round() as u32).max(1);
     push(&mut a, &["-fps_mode", "cfr", "-r", &fps.to_string(), "-g", &gop.to_string()]);
+    // B-frames make the video start late in fragmented MP4 and in clips, so it lags the audio.
+    push(&mut a, &["-bf", "0"]);
 
     let br = p.bitrate_kbps.max(100);
     let b = format!("{br}k");
@@ -169,8 +171,6 @@ pub fn video_args(p: &VideoParams, backend: Backend, input: RawInput) -> anyhow:
             if ten && p.codec == Codec::Hevc {
                 push(&mut a, &["-profile:v", "main10"]);
             }
-            // Fewer B-frames = lower latency & better segment cutting.
-            push(&mut a, &["-bf", "0"]);
         }
         Backend::Nvenc => {
             let preset = match p.speed {
@@ -277,13 +277,14 @@ pub fn video_args(p: &VideoParams, backend: Backend, input: RawInput) -> anyhow:
     Ok(a)
 }
 
-/// Audio input arguments (one `-f pulse -i` per device). Returns (args, number_of_inputs).
+/// Audio input arguments (one `-f pulse -i` per device), aligned with the video in input 0.
+/// Returns (args, number_of_inputs).
 pub fn audio_input_args(a: &AudioSettings) -> (Vec<String>, usize) {
     let mut v: Vec<String> = vec![];
     for d in &a.devices {
         let name = if d.name.trim().is_empty() { "@DEFAULT_MONITOR@" } else { d.name.trim() };
         v.extend(
-            ["-f", "pulse", "-sample_rate", "48000", "-channels", "2", "-fragment_size", "3840", "-i", name]
+            ["-f", "pulse", "-sample_rate", "48000", "-channels", "2", "-fragment_size", "3840", "-isync", "0", "-i", name]
                 .iter()
                 .map(|s| s.to_string()),
         );
