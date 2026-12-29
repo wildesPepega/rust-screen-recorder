@@ -4,6 +4,7 @@ use egui::{Color32, CornerRadius, FontData, FontFamily, FontId, RichText, Stroke
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
+#[derive(Clone, PartialEq)]
 pub struct Palette {
     pub window: Color32,
     /// Navigation column, slightly set off from the content.
@@ -13,6 +14,8 @@ pub struct Palette {
     pub button: Color32,
     pub button_hover: Color32,
     pub line: Color32,
+    /// Check boxes, slider handles; needs more contrast than a button.
+    pub knob: Color32,
     pub text: Color32,
     pub dim: Color32,
     pub accent: Color32,
@@ -61,6 +64,11 @@ fn parse_color(s: &str) -> Option<Color32> {
 }
 
 impl Palette {
+    /// The colours as they are set right now.
+    pub fn load() -> Palette {
+        Palette::from_kdeglobals(&scheme_path().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default())
+    }
+
     /// Read the colours from the contents of `kdeglobals`.
     fn from_kdeglobals(ini: &str) -> Palette {
         let mut colors: HashMap<(String, String), Color32> = HashMap::new();
@@ -93,6 +101,7 @@ impl Palette {
             button: mix(window, text, 0.10),
             button_hover: mix(window, text, 0.17),
             line: mix(window, text, 0.13),
+            knob: mix(window, text, 0.28),
             text,
             dim: readable(get("Window", "ForegroundInactive"), 4.0, mix(window, text, 0.65)),
             accent,
@@ -104,12 +113,15 @@ impl Palette {
     }
 }
 
+/// Where Plasma keeps the active colour scheme.
+pub fn scheme_path() -> Option<std::path::PathBuf> {
+    dirs::config_dir().map(|d| d.join("kdeglobals"))
+}
+
+/// Colours of the overlay window; it is a new process every time it opens.
 pub fn palette() -> &'static Palette {
     static P: OnceLock<Palette> = OnceLock::new();
-    P.get_or_init(|| {
-        let ini = dirs::config_dir().and_then(|d| std::fs::read_to_string(d.join("kdeglobals")).ok()).unwrap_or_default();
-        Palette::from_kdeglobals(&ini)
-    })
+    P.get_or_init(Palette::load)
 }
 
 pub fn hint(s: impl Into<String>) -> RichText {
@@ -174,8 +186,8 @@ pub fn apply(ctx: &egui::Context) {
         state.corner_radius = CornerRadius::same(RADIUS);
         state.expansion = 0.0;
     }
-    // Check boxes, radio buttons and slider handles use `bg_fill`; they need more contrast than buttons.
-    w.inactive.bg_fill = mix(p.window, p.text, 0.28);
+    // Check boxes, radio buttons and slider handles use `bg_fill`.
+    w.inactive.bg_fill = p.knob;
     w.hovered.bg_fill = mix(p.window, p.text, 0.38);
     w.active.bg_fill = w.hovered.bg_fill;
     ctx.set_visuals(v);

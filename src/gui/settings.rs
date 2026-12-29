@@ -843,8 +843,8 @@ impl SettingsEditor {
         let mon_h = mon_w * 9.0 / 16.0;
         let (resp, painter) = ui.allocate_painter(egui::vec2(mon_w, mon_h), egui::Sense::click());
         let screen = resp.rect;
-        painter.rect_filled(screen, 0.0, egui::Color32::from_gray(0x2c));
-        painter.text(screen.center(), egui::Align2::CENTER_CENTER, "Your video", egui::FontId::proportional(16.0), egui::Color32::from_white_alpha(40));
+        painter.rect_filled(screen, 0.0, egui::Color32::from_gray(0x5c));
+        painter.text(screen.center(), egui::Align2::CENTER_CENTER, "Your video", egui::FontId::proportional(16.0), egui::Color32::from_white_alpha(110));
 
         self.ensure_input_preview(ui.ctx());
         self.ensure_controller_preview(ui.ctx());
@@ -866,8 +866,8 @@ impl SettingsEditor {
             let selected = self.ov_sel == corner;
             let hovered = resp.hover_pos().is_some_and(|p| r.contains(p));
             if slot.kind == OverlayKind::None {
-                painter.rect_stroke(r, 6.0, egui::Stroke::new(1.5_f32, egui::Color32::from_white_alpha(if hovered { 140 } else { 60 })), egui::StrokeKind::Inside);
-                painter.text(r.center(), egui::Align2::CENTER_CENTER, "Add", egui::FontId::proportional(13.0), egui::Color32::from_white_alpha(140));
+                painter.rect_stroke(r, 6.0, egui::Stroke::new(1.5_f32, egui::Color32::from_white_alpha(if hovered { 200 } else { 110 })), egui::StrokeKind::Inside);
+                painter.text(r.center(), egui::Align2::CENTER_CENTER, "Add", egui::FontId::proportional(13.0), egui::Color32::from_white_alpha(200));
             } else {
                 let tint = egui::Color32::from_white_alpha(((if enabled { 255.0 } else { 110.0 }) * slot.opacity) as u8);
                 let textured = match slot.kind {

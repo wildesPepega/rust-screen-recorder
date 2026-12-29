@@ -7,6 +7,7 @@
 
 pub mod controller;
 pub mod input;
+pub mod style;
 pub mod webcam;
 pub mod web;
 

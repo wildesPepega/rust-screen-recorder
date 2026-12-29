@@ -80,6 +80,8 @@ ShadowPlay-style instant replay, recording and game capture for **KDE Plasma 6 (
     update rate and custom CSS are set per overlay. The settings show the page live; draw a
     cut-out with the mouse, move it, or resize it at its edges and corners (or type exact
     pixels). A page that cannot be reached yet is retried every few seconds.
+  - Keyboard, mouse and controller are drawn in the colours of the Plasma colour scheme; a change
+    of the scheme shows up in a running recording.
 - **In-game notifications:** Instant Replay on/off, clip saved (with the real clip length),
   recording started/saved and game detected. They are drawn on a layer-shell overlay surface above
   fullscreen games, never take focus and let clicks through, and always appear on the primary

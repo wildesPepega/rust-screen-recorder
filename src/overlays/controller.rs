@@ -5,10 +5,10 @@
 //! often switched on after the recorder started, so /dev/input is rescanned every few seconds.
 //! Only the *current* state is kept for drawing.
 
+use super::style::{centered_text, circle, clear, line, paint, rounded, LiveLook, Look, ID};
 use super::{image_from_pixmap, Slot};
 use crate::config::{ControllerModel, ControllerOverlay};
 use crate::toast::Fonts;
-use ab_glyph::{Font, FontVec, PxScale, ScaleFont};
 use anyhow::Result;
 use evdev::{AbsoluteAxisCode as Abs, EventSummary, KeyCode};
 use parking_lot::Mutex;
@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tiny_skia::{Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
+use tiny_skia::{FillRule, Path, PathBuilder, Pixmap};
 
 const W: f32 = 560.0;
 const H: f32 = 384.0;
@@ -227,6 +227,7 @@ pub fn spawn(cfg: ControllerOverlay, slot: Arc<Slot>, stop: Arc<AtomicBool>) -> 
         let mut drawn: Option<(PadState, f32)> = None;
         let mut alpha: f32 = if cfg.auto_hide { 0.0 } else { 1.0 };
         let mut last = Instant::now();
+        let mut live = LiveLook::new();
         while !stop.load(Ordering::SeqCst) {
             let s = state.lock().clone();
             let dt = last.elapsed().as_secs_f32();
@@ -237,7 +238,8 @@ pub fn spawn(cfg: ControllerOverlay, slot: Arc<Slot>, stop: Arc<AtomicBool>) -> 
                 alpha = if shown { (alpha + step).min(1.0) } else { (alpha - step).max(0.0) };
             }
             let a = (alpha * 10.0).round() / 10.0; // ~10 fade steps
-            let changed = match &drawn {
+            let recolored = live.update();
+            let changed = recolored || match &drawn {
                 None => true,
                 Some((d, da)) => (da - a).abs() > 0.01 || (a > 0.0 && d.differs(&s)),
             };
@@ -245,7 +247,7 @@ pub fn spawn(cfg: ControllerOverlay, slot: Arc<Slot>, stop: Arc<AtomicBool>) -> 
                 if a <= 0.0 {
                     slot.clear();
                 } else {
-                    let mut pm = render(&cfg, &s, &fonts);
+                    let mut pm = render(&cfg, &s, &fonts, &live.look);
                     fade(&mut pm, a);
                     slot.put(image_from_pixmap(pm));
                 }
@@ -323,43 +325,6 @@ fn read_device(mut dev: evdev::Device, state: Arc<Mutex<PadState>>, used: Arc<Mu
 // Rendering
 // ------------------------------------------------------------------------------------------------
 
-const ID: Transform = Transform { sx: 1.0, kx: 0.0, ky: 0.0, sy: 1.0, tx: 0.0, ty: 0.0 };
-const INK: (u8, u8, u8) = (0x10, 0x12, 0x16);
-const TEXT: (u8, u8, u8) = (0xf0, 0xf2, 0xf5);
-const ACCENT: (u8, u8, u8) = (0x3d, 0xdc, 0x97);
-
-fn paint((r, g, b): (u8, u8, u8), a: u8) -> Paint<'static> {
-    let mut p = Paint::default();
-    p.anti_alias = true;
-    p.set_color(Color::from_rgba8(r, g, b, a));
-    p
-}
-
-fn line(width: f32) -> Stroke {
-    Stroke { width, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Default::default() }
-}
-
-fn circle(cx: f32, cy: f32, r: f32) -> Path {
-    PathBuilder::from_circle(cx, cy, r).unwrap()
-}
-
-fn rounded(x: f32, y: f32, w: f32, h: f32, r: f32) -> Path {
-    let r = r.min(w / 2.0).min(h / 2.0);
-    let k = r * 0.4477; // distance of the control points from the corner for a circular arc
-    let mut pb = PathBuilder::new();
-    pb.move_to(x + r, y);
-    pb.line_to(x + w - r, y);
-    pb.cubic_to(x + w - k, y, x + w, y + k, x + w, y + r);
-    pb.line_to(x + w, y + h - r);
-    pb.cubic_to(x + w, y + h - k, x + w - k, y + h, x + w - r, y + h);
-    pb.line_to(x + r, y + h);
-    pb.cubic_to(x + k, y + h, x, y + h - k, x, y + h - r);
-    pb.line_to(x, y + r);
-    pb.cubic_to(x, y + k, x + k, y, x + r, y);
-    pb.close();
-    pb.finish().unwrap()
-}
-
 /// Controller outline; the right half is the mirrored left half.
 fn body(model: ControllerModel) -> Path {
     // (control 1, control 2, end) of each curve on the right half, from the top centre clockwise
@@ -403,29 +368,11 @@ fn body(model: ControllerModel) -> Path {
     pb.finish().unwrap()
 }
 
-fn text_width(font: &FontVec, size: f32, text: &str) -> f32 {
-    let f = font.as_scaled(PxScale::from(size));
-    text.chars().map(|c| f.h_advance(f.glyph_id(c))).sum()
-}
-
-fn centered_text(pm: &mut Pixmap, font: &FontVec, size: f32, cx: f32, cy: f32, text: &str, rgb: (u8, u8, u8)) {
-    let w = text_width(font, size, text);
-    crate::toast::draw_text(pm, font, size, cx - w / 2.0, cy + size * 0.36, w + 8.0, text, rgb, 1.0);
-}
-
-struct Look {
-    idle: Paint<'static>,
-    hot: Paint<'static>,
-    border: Paint<'static>,
-    well: Paint<'static>,
-}
-
-/// One face button: its colour, and the symbol drawn on it.
+/// One face button and the symbol on it.
 struct Face {
     btn: Btn,
     dx: f32,
     dy: f32,
-    rgb: (u8, u8, u8),
     glyph: Glyph,
 }
 
@@ -440,21 +387,21 @@ enum Glyph {
 fn faces(model: ControllerModel) -> [Face; 4] {
     match model {
         ControllerModel::Xbox => [
-            Face { btn: Btn::South, dx: 0.0, dy: 1.0, rgb: (0x7b, 0xd3, 0x4f), glyph: Glyph::Letter("A") },
-            Face { btn: Btn::East, dx: 1.0, dy: 0.0, rgb: (0xf0, 0x5a, 0x4f), glyph: Glyph::Letter("B") },
-            Face { btn: Btn::West, dx: -1.0, dy: 0.0, rgb: (0x4f, 0x9d, 0xf5), glyph: Glyph::Letter("X") },
-            Face { btn: Btn::North, dx: 0.0, dy: -1.0, rgb: (0xf5, 0xc9, 0x3a), glyph: Glyph::Letter("Y") },
+            Face { btn: Btn::South, dx: 0.0, dy: 1.0, glyph: Glyph::Letter("A") },
+            Face { btn: Btn::East, dx: 1.0, dy: 0.0, glyph: Glyph::Letter("B") },
+            Face { btn: Btn::West, dx: -1.0, dy: 0.0, glyph: Glyph::Letter("X") },
+            Face { btn: Btn::North, dx: 0.0, dy: -1.0, glyph: Glyph::Letter("Y") },
         ],
         ControllerModel::PlayStation => [
-            Face { btn: Btn::South, dx: 0.0, dy: 1.0, rgb: (0x7c, 0xa8, 0xff), glyph: Glyph::Cross },
-            Face { btn: Btn::East, dx: 1.0, dy: 0.0, rgb: (0xf2, 0x6d, 0x6d), glyph: Glyph::Circle },
-            Face { btn: Btn::West, dx: -1.0, dy: 0.0, rgb: (0xe9, 0x8f, 0xd0), glyph: Glyph::Square },
-            Face { btn: Btn::North, dx: 0.0, dy: -1.0, rgb: (0x4f, 0xd8, 0xb0), glyph: Glyph::Triangle },
+            Face { btn: Btn::South, dx: 0.0, dy: 1.0, glyph: Glyph::Cross },
+            Face { btn: Btn::East, dx: 1.0, dy: 0.0, glyph: Glyph::Circle },
+            Face { btn: Btn::West, dx: -1.0, dy: 0.0, glyph: Glyph::Square },
+            Face { btn: Btn::North, dx: 0.0, dy: -1.0, glyph: Glyph::Triangle },
         ],
     }
 }
 
-fn draw_glyph(pm: &mut Pixmap, fonts: &Fonts, g: &Glyph, cx: f32, cy: f32, rgb: (u8, u8, u8)) {
+fn draw_glyph(pm: &mut Pixmap, fonts: &Fonts, g: &Glyph, cx: f32, cy: f32, rgb: super::style::Rgb) {
     let p = paint(rgb, 255);
     let r = 7.0;
     let mut pb = PathBuilder::new();
@@ -488,21 +435,15 @@ fn draw_glyph(pm: &mut Pixmap, fonts: &Fonts, g: &Glyph, cx: f32, cy: f32, rgb: 
 }
 
 fn draw_stick(pm: &mut Pixmap, look: &Look, cx: f32, cy: f32, x: f32, y: f32, pressed: bool) {
-    let well = circle(cx, cy, 33.0);
-    pm.fill_path(&well, &look.well, FillRule::Winding, ID, None);
-    pm.stroke_path(&well, &look.border, &line(1.4), ID, None);
+    look.fill_well(pm, &circle(cx, cy, 33.0), false);
     // Keep the cap inside the well, also on a diagonal.
     let len = (x * x + y * y).sqrt();
     let (x, y) = if len > 1.0 { (x / len, y / len) } else { (x, y) };
-    let moved = len > DEADZONE * 2.0;
-    let (px, py) = (cx + x * 13.0, cy + y * 13.0);
-    let cap = circle(px, py, 21.0);
-    let cap_idle = paint((0x3c, 0x41, 0x4c), 255);
-    pm.fill_path(&cap, if pressed { &look.hot } else { &cap_idle }, FillRule::Winding, ID, None);
-    let rim = if moved && !pressed { paint(ACCENT, 255) } else { paint((255, 255, 255), 90) };
-    pm.stroke_path(&cap, &rim, &line(if moved { 2.4 } else { 1.4 }), ID, None);
-    let dimple = if pressed { paint(INK, 70) } else { paint((255, 255, 255), 30) };
-    pm.stroke_path(&circle(px, py, 12.0), &dimple, &line(1.6), ID, None);
+    let cap = circle(cx + x * 12.0, cy + y * 12.0, 20.0);
+    pm.fill_path(&cap, &paint(if pressed { look.accent } else { look.knob }, 255), FillRule::Winding, ID, None);
+    if len > DEADZONE * 2.0 && !pressed {
+        pm.stroke_path(&cap, &paint(look.accent, 255), &line(3.0), ID, None);
+    }
 }
 
 fn draw_dpad(pm: &mut Pixmap, look: &Look, cx: f32, cy: f32, s: &PadState) {
@@ -513,14 +454,14 @@ fn draw_dpad(pm: &mut Pixmap, look: &Look, cx: f32, cy: f32, s: &PadState) {
         pb.push_path(&rounded(cx - len, cy - arm, len * 2.0, arm * 2.0, 5.0));
         pb.finish().unwrap()
     };
-    pm.fill_path(&cross, &look.well, FillRule::Winding, ID, None);
+    look.fill_well(pm, &cross, false);
     for (btn, dx, dy) in [(Btn::Up, 0.0, -1.0), (Btn::Down, 0.0, 1.0), (Btn::Left, -1.0, 0.0), (Btn::Right, 1.0, 0.0)] {
         let on = s.pressed.contains(&btn);
         if on {
             let (x0, y0) = (cx + dx * arm - arm * (1.0 - f32::abs(dx)), cy + dy * arm - arm * (1.0 - f32::abs(dy)));
             let (w, h) = (if dx == 0.0 { arm * 2.0 } else { len - arm }, if dy == 0.0 { arm * 2.0 } else { len - arm });
             let (x0, y0) = (if dx < 0.0 { cx - len } else { x0 }, if dy < 0.0 { cy - len } else { y0 });
-            pm.fill_path(&rounded(x0, y0, w, h, 5.0), &look.hot, FillRule::Winding, ID, None);
+            look.fill_well(pm, &rounded(x0, y0, w, h, 5.0), true);
         }
         // Small arrow on each arm.
         let (tx, ty) = (cx + dx * (len - 9.0), cy + dy * (len - 9.0));
@@ -529,121 +470,80 @@ fn draw_dpad(pm: &mut Pixmap, look: &Look, cx: f32, cy: f32, s: &PadState) {
         pb.line_to(tx - dx * 2.5 + dy * 4.5, ty - dy * 2.5 + dx * 4.5);
         pb.line_to(tx - dx * 2.5 - dy * 4.5, ty - dy * 2.5 - dx * 4.5);
         pb.close();
-        let col = if on { paint(INK, 255) } else { paint((255, 255, 255), 110) };
-        pm.fill_path(&pb.finish().unwrap(), &col, FillRule::Winding, ID, None);
+        pm.fill_path(&pb.finish().unwrap(), &paint(look.ink(on), if on { 255 } else { 150 }), FillRule::Winding, ID, None);
     }
-    // Outline of the whole cross (drawn as the union of both bars).
-    let mut outline = PathBuilder::new();
-    let r = 5.0;
-    let pts = [
-        (cx - arm, cy - len), (cx + arm, cy - len), (cx + arm, cy - arm), (cx + len, cy - arm), (cx + len, cy + arm), (cx + arm, cy + arm),
-        (cx + arm, cy + len), (cx - arm, cy + len), (cx - arm, cy + arm), (cx - len, cy + arm), (cx - len, cy - arm), (cx - arm, cy - arm),
-    ];
-    for (i, p) in pts.iter().enumerate() {
-        let prev = pts[(i + pts.len() - 1) % pts.len()];
-        let next = pts[(i + 1) % pts.len()];
-        let toward = |q: (f32, f32)| {
-            let (dx, dy) = (q.0 - p.0, q.1 - p.1);
-            let l = (dx * dx + dy * dy).sqrt();
-            (p.0 + dx / l * r, p.1 + dy / l * r)
-        };
-        let (a, b) = (toward(prev), toward(next));
-        if i == 0 {
-            outline.move_to(a.0, a.1);
-        } else {
-            outline.line_to(a.0, a.1);
-        }
-        outline.quad_to(p.0, p.1, b.0, b.1);
-    }
-    outline.close();
-    pm.stroke_path(&outline.finish().unwrap(), &look.border, &line(1.4), ID, None);
 }
 
 /// Shoulder button or trigger. `amount` 0 … 1 fills it from the bottom. The body later covers
 /// the lower part, so the label sits at `label_y` in the part that stays visible.
 fn draw_shoulder(pm: &mut Pixmap, look: &Look, fonts: &Fonts, (x, y, w, h): (f32, f32, f32, f32), label_y: f32, amount: f32, label: &str) {
     let shape = rounded(x, y, w, h, 9.0);
-    pm.fill_path(&shape, &look.idle, FillRule::Winding, ID, None);
+    look.fill(pm, &shape, false);
     if amount > 0.01 {
         let mut mask = tiny_skia::Mask::new(pm.width(), pm.height()).unwrap();
         mask.fill_path(&shape, FillRule::Winding, true, ID);
         let fh = h * amount.clamp(0.0, 1.0);
         let fill = tiny_skia::Rect::from_xywh(x, y + h - fh, w, fh).unwrap();
-        pm.fill_rect(fill, &look.hot, ID, Some(&mask));
+        pm.fill_rect(fill, &paint(look.accent, 255), ID, Some(&mask));
     }
-    pm.stroke_path(&shape, &look.border, &line(1.4), ID, None);
     let covered = y + h - h * amount.clamp(0.0, 1.0) < label_y;
-    centered_text(pm, &fonts.bold, 14.0, x + w / 2.0, label_y, label, if covered { INK } else { TEXT });
+    centered_text(pm, &fonts.bold, 14.0, x + w / 2.0, label_y, label, look.ink(covered));
 }
 
 /// Draw the controller for `s` (also used for the preview in the settings).
-pub fn render(cfg: &ControllerOverlay, s: &PadState, fonts: &Fonts) -> Pixmap {
+pub fn render(cfg: &ControllerOverlay, s: &PadState, fonts: &Fonts, look: &Look) -> Pixmap {
     let mut pm = Pixmap::new(W as u32, H as u32).unwrap();
-    let look = Look { idle: paint((18, 20, 26), 205), hot: paint(ACCENT, 250), border: paint((255, 255, 255), 60), well: paint((8, 9, 12), 235) };
     let ps = cfg.model == ControllerModel::PlayStation;
     let down = |b: Btn| s.pressed.contains(&b);
 
     // Triggers and shoulder buttons peek out behind the body.
     let (lt, rt, lb, rb) = if ps { ("L2", "R2", "L1", "R1") } else { ("LT", "RT", "LB", "RB") };
     let on = |b: Btn| if down(b) { 1.0 } else { 0.0 };
-    draw_shoulder(&mut pm, &look, fonts, (104.0, 2.0, 70.0, 38.0), 21.0, s.lt, lt);
-    draw_shoulder(&mut pm, &look, fonts, (W - 174.0, 2.0, 70.0, 38.0), 21.0, s.rt, rt);
-    draw_shoulder(&mut pm, &look, fonts, (84.0, 44.0, 124.0, 40.0), 55.5, on(Btn::L1), lb);
-    draw_shoulder(&mut pm, &look, fonts, (W - 208.0, 44.0, 124.0, 40.0), 55.5, on(Btn::R1), rb);
+    draw_shoulder(&mut pm, look, fonts, (104.0, 2.0, 70.0, 38.0), 21.0, s.lt, lt);
+    draw_shoulder(&mut pm, look, fonts, (W - 174.0, 2.0, 70.0, 38.0), 21.0, s.rt, rt);
+    draw_shoulder(&mut pm, look, fonts, (84.0, 44.0, 124.0, 40.0), 55.5, on(Btn::L1), lb);
+    draw_shoulder(&mut pm, look, fonts, (W - 208.0, 44.0, 124.0, 40.0), 55.5, on(Btn::R1), rb);
 
     // Body (translucent: clear what it covers first so the shoulders do not shine through).
     let body = body(cfg.model);
-    let mut clear = Paint::default();
-    clear.anti_alias = true;
-    clear.blend_mode = tiny_skia::BlendMode::Clear;
-    pm.fill_path(&body, &clear, FillRule::Winding, ID, None);
-    pm.fill_path(&body, &look.idle, FillRule::Winding, ID, None);
-    pm.stroke_path(&body, &look.border, &line(1.6), ID, None);
+    clear(&mut pm, &body);
+    look.fill(&mut pm, &body, false);
 
     // Where things sit: Xbox has the left stick on top, PlayStation the d-pad.
     let (upper_left, lower_left, lower_right, face) = ((150.0, 152.0), (216.0, 218.0), (344.0, 218.0), (410.0, 152.0));
     let (lstick, dpad) = if ps { (lower_left, upper_left) } else { (upper_left, lower_left) };
-    draw_stick(&mut pm, &look, lstick.0, lstick.1, s.lx, s.ly, down(Btn::L3));
-    draw_stick(&mut pm, &look, lower_right.0, lower_right.1, s.rx, s.ry, down(Btn::R3));
-    draw_dpad(&mut pm, &look, dpad.0, dpad.1, s);
+    draw_stick(&mut pm, look, lstick.0, lstick.1, s.lx, s.ly, down(Btn::L3));
+    draw_stick(&mut pm, look, lower_right.0, lower_right.1, s.rx, s.ry, down(Btn::R3));
+    draw_dpad(&mut pm, look, dpad.0, dpad.1, s);
 
     for f in faces(cfg.model) {
         let (cx, cy) = (face.0 + f.dx * 31.0, face.1 + f.dy * 31.0);
         let on = down(f.btn);
-        let c = circle(cx, cy, 16.5);
-        let lit = paint(f.rgb, 255);
-        pm.fill_path(&c, if on { &lit } else { &look.well }, FillRule::Winding, ID, None);
-        pm.stroke_path(&c, &if on { paint((255, 255, 255), 120) } else { paint(f.rgb, 150) }, &line(1.5), ID, None);
-        draw_glyph(&mut pm, fonts, &f.glyph, cx, cy, if on { INK } else { f.rgb });
+        look.fill_well(&mut pm, &circle(cx, cy, 16.5), on);
+        draw_glyph(&mut pm, fonts, &f.glyph, cx, cy, look.ink(on));
     }
 
     // Centre: menu buttons and the logo button.
-    let small = |pm: &mut Pixmap, shape: &Path, on: bool| {
-        pm.fill_path(shape, if on { &look.hot } else { &look.well }, FillRule::Winding, ID, None);
-        pm.stroke_path(shape, &look.border, &line(1.3), ID, None);
-    };
     if ps {
         // Touchpad, with Create / Options beside it and the PS button between the sticks.
         let pad = rounded(222.0, 92.0, 116.0, 70.0, 12.0);
-        pm.fill_path(&pad, &paint((255, 255, 255), 16), FillRule::Winding, ID, None);
-        pm.stroke_path(&pad, &look.border, &line(1.3), ID, None);
-        small(&mut pm, &rounded(196.0, 96.0, 13.0, 26.0, 6.5), down(Btn::Select));
-        small(&mut pm, &rounded(351.0, 96.0, 13.0, 26.0, 6.5), down(Btn::Start));
-        small(&mut pm, &circle(280.0, 218.0, 13.0), down(Btn::Guide));
+        look.fill_well(&mut pm, &pad, false);
+        look.fill_well(&mut pm, &rounded(196.0, 96.0, 13.0, 26.0, 6.5), down(Btn::Select));
+        look.fill_well(&mut pm, &rounded(351.0, 96.0, 13.0, 26.0, 6.5), down(Btn::Start));
+        look.fill_well(&mut pm, &circle(280.0, 218.0, 13.0), down(Btn::Guide));
     } else {
-        small(&mut pm, &circle(246.0, 152.0, 10.5), down(Btn::Select));
-        small(&mut pm, &circle(314.0, 152.0, 10.5), down(Btn::Start));
-        small(&mut pm, &circle(280.0, 110.0, 18.0), down(Btn::Guide));
+        look.fill_well(&mut pm, &circle(246.0, 152.0, 10.5), down(Btn::Select));
+        look.fill_well(&mut pm, &circle(314.0, 152.0, 10.5), down(Btn::Start));
+        look.fill_well(&mut pm, &circle(280.0, 110.0, 18.0), down(Btn::Guide));
         // The guide button's "X".
-        let col = if down(Btn::Guide) { paint(INK, 255) } else { paint((255, 255, 255), 120) };
+        let ink = |on: bool| paint(look.ink(on), if on { 255 } else { 170 });
         let mut pb = PathBuilder::new();
         pb.move_to(273.0, 103.0);
         pb.line_to(287.0, 117.0);
         pb.move_to(287.0, 103.0);
         pb.line_to(273.0, 117.0);
-        pm.stroke_path(&pb.finish().unwrap(), &col, &line(2.6), ID, None);
+        pm.stroke_path(&pb.finish().unwrap(), &ink(down(Btn::Guide)), &line(2.6), ID, None);
         // View (two windows) and menu (three lines) symbols.
-        let ink = |on: bool| if on { paint(INK, 255) } else { paint((255, 255, 255), 130) };
         let mut pb = PathBuilder::new();
         for dy in [-3.5, 0.0, 3.5] {
             pb.move_to(309.5, 152.0 + dy);
@@ -661,7 +561,7 @@ pub fn render(cfg: &ControllerOverlay, s: &PadState, fonts: &Fonts) -> Pixmap {
 /// Static preview with a few inputs active, for the settings.
 pub fn preview(cfg: &ControllerOverlay) -> Option<super::Image> {
     let fonts = Fonts::load().ok()?;
-    Some(image_from_pixmap(render(cfg, &sample_state(), &fonts)))
+    Some(image_from_pixmap(render(cfg, &sample_state(), &fonts, &Look::load())))
 }
 
 fn sample_state() -> PadState {
@@ -688,7 +588,7 @@ mod tests {
     #[test]
     fn fade_scales_premultiplied_pixels() {
         let mut pm = Pixmap::new(1, 1).unwrap();
-        pm.fill(Color::from_rgba8(200, 100, 50, 255));
+        pm.fill(tiny_skia::Color::from_rgba8(200, 100, 50, 255));
         fade(&mut pm, 0.5);
         assert_eq!(pm.data(), &[100, 50, 25, 128]);
         fade(&mut pm, 1.0);
@@ -786,7 +686,7 @@ mod tests {
         for (name, model) in [("xbox", ControllerModel::Xbox), ("playstation", ControllerModel::PlayStation)] {
             let cfg = ControllerOverlay { model, ..Default::default() };
             for (state, s) in [("idle", PadState::default()), ("sample", sample_state()), ("busy", busy.clone())] {
-                render(&cfg, &s, &fonts).save_png(std::path::Path::new(&dir).join(format!("pad_{name}_{state}.png"))).unwrap();
+                render(&cfg, &s, &fonts, &Look::load()).save_png(std::path::Path::new(&dir).join(format!("pad_{name}_{state}.png"))).unwrap();
             }
         }
     }

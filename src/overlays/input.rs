@@ -4,9 +4,10 @@
 //! directly. That needs membership in the `input` group (see [`has_access`]). Only the *current*
 //! state is kept for drawing – nothing is logged or stored.
 
+use super::style::{centered_text, clear, line, paint, rounded, LiveLook, Look, ID};
 use super::{image_from_pixmap, Slot};
 use crate::config::{InputOverlay, KeyLabels, KeyboardLayout};
-use crate::toast::{draw_text, Fonts};
+use crate::toast::Fonts;
 use anyhow::{bail, Result};
 use evdev::{EventSummary, KeyCode, RelativeAxisCode};
 use parking_lot::Mutex;
@@ -15,11 +16,11 @@ use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform};
+use tiny_skia::{FillRule, PathBuilder, Pixmap};
 
 const U: f32 = 40.0; // pixels per key unit
 const PAD: f32 = 8.0;
-const GAP: f32 = 3.0;
+const GAP: f32 = 4.0;
 const SCROLL_FLASH: Duration = Duration::from_millis(220);
 
 #[derive(Default, Clone)]
@@ -66,11 +67,13 @@ pub fn spawn(cfg: InputOverlay, slot: Arc<Slot>, stop: Arc<AtomicBool>) -> Resul
                 return;
             }
         };
+        let mut live = LiveLook::new();
         while !stop.load(Ordering::SeqCst) {
             let s = state.lock().clone();
             let animating = [s.wheel_up, s.wheel_down].iter().flatten().any(|t| t.elapsed() < SCROLL_FLASH + Duration::from_millis(50));
-            if changed.swap(false, Ordering::Relaxed) || animating {
-                slot.put(image_from_pixmap(render(&cfg, &s, labels, &fonts)));
+            let recolored = live.update();
+            if changed.swap(false, Ordering::Relaxed) || animating || recolored {
+                slot.put(image_from_pixmap(render(&cfg, &s, labels, &fonts, &live.look)));
             }
             std::thread::sleep(Duration::from_millis(33));
         }
@@ -393,55 +396,15 @@ fn label(c: KeyCode, de: bool) -> String {
 // Rendering
 // ------------------------------------------------------------------------------------------------
 
-fn rounded(x: f32, y: f32, w: f32, h: f32, r: f32) -> tiny_skia::Path {
-    let r = r.min(w / 2.0).min(h / 2.0);
-    let mut pb = PathBuilder::new();
-    pb.move_to(x + r, y);
-    pb.line_to(x + w - r, y);
-    pb.quad_to(x + w, y, x + w, y + r);
-    pb.line_to(x + w, y + h - r);
-    pb.quad_to(x + w, y + h, x + w - r, y + h);
-    pb.line_to(x + r, y + h);
-    pb.quad_to(x, y + h, x, y + h - r);
-    pb.line_to(x, y + r);
-    pb.quad_to(x, y, x + r, y);
-    pb.close();
-    pb.finish().unwrap()
-}
-
-struct Style {
-    idle: Paint<'static>,
-    hot: Paint<'static>,
-    border: Paint<'static>,
-}
-
-fn paint(r: u8, g: u8, b: u8, a: u8) -> Paint<'static> {
-    let mut p = Paint::default();
-    p.anti_alias = true;
-    p.set_color(Color::from_rgba8(r, g, b, a));
-    p
-}
-
-fn draw_key(pm: &mut Pixmap, st: &Style, x: f32, y: f32, w: f32, h: f32, down: bool) {
-    let path = rounded(x, y, w, h, 6.0);
-    pm.fill_path(&path, if down { &st.hot } else { &st.idle }, FillRule::Winding, Transform::identity(), None);
-    pm.stroke_path(&path, &st.border, &Stroke { width: 1.2, ..Default::default() }, Transform::identity(), None);
-}
-
 /// Mouse is 2.6 × 4.2 units, drawn at (ox, oy) in pixels.
-fn draw_mouse(pm: &mut Pixmap, st: &Style, ox: f32, oy: f32, s: &InputState) {
+fn draw_mouse(pm: &mut Pixmap, look: &Look, ox: f32, oy: f32, s: &InputState) {
     let (w, h) = (2.6 * U, 4.2 * U);
     let down = |c: KeyCode| s.pressed.contains(&c.code());
-    let id = Transform::identity();
-    let line = |width: f32| Stroke { width, line_cap: tiny_skia::LineCap::Round, line_join: tiny_skia::LineJoin::Round, ..Default::default() };
-    let dark = paint(8, 9, 12, 235);
     let (cx, top) = (ox + w / 2.0, oy);
 
     // Side buttons sit behind the body and stick out on the left: forward (extra) above back (side).
     for (code, y) in [(KeyCode::BTN_EXTRA, 0.40), (KeyCode::BTN_SIDE, 0.535)] {
-        let sb = rounded(ox - 6.5, oy + h * y, 16.0, h * 0.115, 5.0);
-        pm.fill_path(&sb, if down(code) { &st.hot } else { &st.idle }, FillRule::Winding, id, None);
-        pm.stroke_path(&sb, &st.border, &line(1.2), id, None);
+        look.fill(pm, &rounded(ox - 6.5, oy + h * y, 16.0, h * 0.115, 4.0), down(code));
     }
 
     // Body: narrow shoulders at the top, widest below the buttons, round palm rest.
@@ -455,82 +418,53 @@ fn draw_mouse(pm: &mut Pixmap, st: &Style, ox: f32, oy: f32, s: &InputState) {
         pb.close();
         pb.finish().unwrap()
     };
-    // The side buttons are translucent: clear what the body covers so nothing shines through.
-    let mut clear = Paint::default();
-    clear.anti_alias = true;
-    clear.blend_mode = tiny_skia::BlendMode::Clear;
-    pm.fill_path(&body, &clear, FillRule::Winding, id, None);
-    pm.fill_path(&body, &st.idle, FillRule::Winding, id, None);
+    clear(pm, &body);
+    look.fill(pm, &body, false);
 
     // Everything on the body is clipped to its outline.
     let mut mask = tiny_skia::Mask::new(pm.width(), pm.height()).unwrap();
-    mask.fill_path(&body, FillRule::Winding, true, id);
+    mask.fill_path(&body, FillRule::Winding, true, ID);
 
     // The seam between the buttons and the palm rest sags slightly towards the middle.
     let (seam_edge, seam_mid) = (oy + h * 0.415, oy + h * 0.455);
-    let gap = w * 0.022;
-    let button = |left: bool| {
-        let dir = if left { -1.0 } else { 1.0 };
-        let mut pb = PathBuilder::new();
-        pb.move_to(cx + dir * gap, top - 2.0);
-        pb.line_to(cx + dir * (w / 2.0 + 2.0), top - 2.0);
-        pb.line_to(cx + dir * (w / 2.0 + 2.0), seam_edge);
-        pb.quad_to(cx + dir * w / 4.0, (seam_edge + 3.0 * seam_mid) / 4.0, cx + dir * gap, seam_mid);
-        pb.close();
-        pb.finish().unwrap()
-    };
-    for (code, left) in [(KeyCode::BTN_LEFT, true), (KeyCode::BTN_RIGHT, false)] {
+    for (code, dir) in [(KeyCode::BTN_LEFT, -1.0), (KeyCode::BTN_RIGHT, 1.0)] {
         if down(code) {
-            pm.fill_path(&button(left), &st.hot, FillRule::Winding, id, Some(&mask));
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx, top - 2.0);
+            pb.line_to(cx + dir * (w / 2.0 + 2.0), top - 2.0);
+            pb.line_to(cx + dir * (w / 2.0 + 2.0), seam_edge);
+            pb.quad_to(cx + dir * w / 4.0, (seam_edge + 3.0 * seam_mid) / 4.0, cx, seam_mid);
+            pb.close();
+            pm.fill_path(&pb.finish().unwrap(), &paint(look.accent, 255), FillRule::Winding, ID, Some(&mask));
         }
     }
-    // Seams: between the buttons and below them.
-    let seam = paint(255, 255, 255, 70);
     let mut pb = PathBuilder::new();
     pb.move_to(ox - 2.0, seam_edge);
     pb.quad_to(cx, 2.0 * seam_mid - seam_edge, ox + w + 2.0, seam_edge);
     pb.move_to(cx, top);
     pb.line_to(cx, seam_mid);
-    pm.stroke_path(&pb.finish().unwrap(), &seam, &line(1.4), id, Some(&mask));
+    pm.stroke_path(&pb.finish().unwrap(), &paint(look.edge, 255), &line(1.5), ID, Some(&mask));
 
-    // Scroll wheel in its slot, with grip ridges.
-    let (ww, wh) = (w * 0.15, h * 0.165);
-    let (wx, wy) = (cx - ww / 2.0, oy + h * 0.125);
-    let slot = rounded(wx - 4.0, wy - 4.0, ww + 8.0, wh + 8.0, ww / 2.0 + 4.0);
-    pm.fill_path(&slot, &clear, FillRule::Winding, id, None);
-    pm.fill_path(&slot, &dark, FillRule::Winding, id, None);
-    let wheel = rounded(wx, wy, ww, wh, ww / 2.0);
-    let wheel_down = down(KeyCode::BTN_MIDDLE);
-    let wheel_idle = paint(78, 84, 96, 255);
-    pm.fill_path(&wheel, if wheel_down { &st.hot } else { &wheel_idle }, FillRule::Winding, id, None);
-    let ridge = if wheel_down { paint(0x10, 0x12, 0x16, 200) } else { paint(255, 255, 255, 80) };
-    let mut pb = PathBuilder::new();
-    for i in 1..=3 {
-        let y = wy + wh * i as f32 / 4.0;
-        pb.move_to(wx + 3.5, y);
-        pb.line_to(wx + ww - 3.5, y);
-    }
-    pm.stroke_path(&pb.finish().unwrap(), &ridge, &line(1.3), id, None);
-
-    // Scroll direction: chevrons above and below the wheel light up while scrolling.
+    // Scroll wheel in its slot. The slot is long enough for the arrows above and below the wheel.
+    let (ww, wh) = (w * 0.13, h * 0.15);
+    let (wx, wy) = (cx - ww / 2.0, oy + h * 0.13);
+    look.fill_well(pm, &rounded(wx - 5.0, wy - 13.0, ww + 10.0, wh + 26.0, ww / 2.0 + 5.0), false);
+    let wheel = paint(if down(KeyCode::BTN_MIDDLE) { look.accent } else { look.knob }, 255);
+    pm.fill_path(&rounded(wx, wy, ww, wh, ww / 2.0), &wheel, FillRule::Winding, ID, None);
     let flash = |t: Option<Instant>| t.is_some_and(|t| t.elapsed() < SCROLL_FLASH);
-    for (up, on) in [(true, flash(s.wheel_up)), (false, flash(s.wheel_down))] {
-        let (tip, dir) = if up { (wy - 13.0, 1.0) } else { (wy + wh + 13.0, -1.0) };
-        let mut pb = PathBuilder::new();
-        pb.move_to(cx - 6.5, tip + dir * 5.5);
-        pb.line_to(cx, tip);
-        pb.line_to(cx + 6.5, tip + dir * 5.5);
-        let p = if on { st.hot.clone() } else { paint(255, 255, 255, 70) };
-        // On a pressed (green) button the idle chevron would vanish: draw a dark backing first.
-        pm.stroke_path(&pb.clone().finish().unwrap(), &paint(8, 9, 12, if on { 200 } else { 0 }), &line(4.6), id, None);
-        pm.stroke_path(&pb.finish().unwrap(), &p, &line(2.4), id, None);
+    for (on, tip, dir) in [(flash(s.wheel_up), wy - 9.0, 1.0), (flash(s.wheel_down), wy + wh + 9.0, -1.0)] {
+        if on {
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx - 5.0, tip + dir * 5.0);
+            pb.line_to(cx, tip);
+            pb.line_to(cx + 5.0, tip + dir * 5.0);
+            pm.stroke_path(&pb.finish().unwrap(), &paint(look.accent, 255), &line(2.4), ID, None);
+        }
     }
-
-    pm.stroke_path(&body, &st.border, &line(1.5), id, None);
 }
 
 /// Draw the overlay for `s` (also used for the preview in the settings).
-pub fn render(cfg: &InputOverlay, s: &InputState, de: bool, fonts: &Fonts) -> Pixmap {
+pub fn render(cfg: &InputOverlay, s: &InputState, de: bool, fonts: &Fonts, look: &Look) -> Pixmap {
     let keys = match cfg.layout {
         KeyboardLayout::Full => full_layout(),
         KeyboardLayout::Gaming => gaming_layout(),
@@ -541,17 +475,16 @@ pub fn render(cfg: &InputOverlay, s: &InputState, de: bool, fonts: &Fonts) -> Pi
     let width = (PAD * 2.0 + mouse_w + kb_w).ceil() as u32;
     let height = (PAD * 2.0 + kb_h.max(if cfg.show_mouse { 4.2 * U } else { 0.0 })).ceil() as u32;
     let mut pm = Pixmap::new(width, height).unwrap();
-    let st = Style { idle: paint(18, 20, 26, 190), hot: paint(0x3d, 0xdc, 0x97, 245), border: paint(255, 255, 255, 46) };
     if cfg.show_mouse {
         let my = PAD + (kb_h - 4.2 * U).max(0.0) / 2.0;
-        draw_mouse(&mut pm, &st, PAD + 4.0, my, s);
+        draw_mouse(&mut pm, look, PAD + 4.0, my, s);
     }
     let x0 = PAD + mouse_w;
     for key in &keys {
         let (x, y) = (x0 + key.x * U + GAP / 2.0, PAD + key.y * U + GAP / 2.0);
         let (w, h) = (key.w * U - GAP, key.h * U - GAP);
         let down = s.pressed.contains(&key.code.code());
-        draw_key(&mut pm, &st, x, y, w, h, down);
+        look.fill(&mut pm, &rounded(x, y, w, h, 5.0), down);
         let text = label(key.code, de);
         let arrow = match key.code {
             KeyCode::KEY_UP => Some((0.0, -1.0)),
@@ -568,14 +501,10 @@ pub fn render(cfg: &InputOverlay, s: &InputState, de: bool, fonts: &Fonts) -> Pi
             pb.line_to(cx - dx * r * 0.6 + dy * r * 0.9, cy - dy * r * 0.6 + dx * r * 0.9);
             pb.line_to(cx - dx * r * 0.6 - dy * r * 0.9, cy - dy * r * 0.6 - dx * r * 0.9);
             pb.close();
-            let col = if down { paint(0x10, 0x12, 0x16, 255) } else { paint(0xf0, 0xf2, 0xf5, 235) };
-            pm.fill_path(&pb.finish().unwrap(), &col, FillRule::Winding, Transform::identity(), None);
+            pm.fill_path(&pb.finish().unwrap(), &paint(look.ink(down), 255), FillRule::Winding, ID, None);
         } else if !text.is_empty() {
-            let size = if text.chars().count() > 2 { 12.0 } else { 17.0 };
-            let col = if down { (0x10, 0x12, 0x16) } else { (0xf0, 0xf2, 0xf5) };
-            // approximate centring
-            let tw = text.chars().count() as f32 * size * 0.55;
-            draw_text(&mut pm, &fonts.bold, size, x + (w - tw).max(4.0) / 2.0, y + h / 2.0 + size * 0.36, w - 4.0, &text, col, 1.0);
+            let (font, size) = if text.chars().count() > 1 { (&fonts.regular, 12.5) } else { (&fonts.bold, 16.0) };
+            centered_text(&mut pm, font, size, x + w / 2.0, y + h / 2.0, &text, look.ink(down));
         }
     }
     pm
@@ -589,7 +518,7 @@ pub fn preview(cfg: &InputOverlay) -> Option<super::Image> {
     for c in [KeyCode::KEY_W, KeyCode::KEY_LEFTSHIFT, KeyCode::BTN_LEFT] {
         s.pressed.insert(c.code());
     }
-    Some(image_from_pixmap(render(cfg, &s, resolve_labels(cfg.labels), &fonts)))
+    Some(image_from_pixmap(render(cfg, &s, resolve_labels(cfg.labels), &fonts, &Look::load())))
 }
 
 #[cfg(test)]
@@ -607,7 +536,7 @@ mod tests {
         s.wheel_up = Some(Instant::now());
         for (name, layout) in [("gaming", KeyboardLayout::Gaming), ("full", KeyboardLayout::Full)] {
             let cfg = InputOverlay { layout, show_mouse: true, labels: KeyLabels::De };
-            render(&cfg, &s, true, &fonts).save_png(std::path::Path::new(&dir).join(format!("input_{name}.png"))).unwrap();
+            render(&cfg, &s, true, &fonts, &Look::load()).save_png(std::path::Path::new(&dir).join(format!("input_{name}.png"))).unwrap();
         }
     }
 }

@@ -3,12 +3,14 @@
 //! Drawn on a wlr-layer-shell surface in the *overlay* layer: shown above fullscreen games, never
 //! takes keyboard focus and lets every click pass through, so the game is never interrupted.
 
+use crate::gui::theme::{self, Palette};
+use crate::overlays::style::{paint, rounded};
 use ab_glyph::{Font, FontVec, PxScale, ScaleFont};
 use anyhow::{anyhow, Result};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::time::{Duration, Instant};
-use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Rect, Transform};
+use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Transform};
 use wayland_client::protocol::{wl_buffer, wl_compositor, wl_output, wl_region, wl_registry, wl_shm, wl_shm_pool, wl_surface};
 use wayland_protocols_plasma::output_order::v1::client::kde_output_order_v1;
 use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle};
@@ -25,15 +27,15 @@ const MIN_SHOW: Duration = Duration::from_millis(1600);
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ToastKind {
-    /// Green – saved / on.
+    /// Saved, turned on.
     Success,
-    /// Red – recording.
+    /// Recording.
     Record,
-    /// Grey – off / info.
+    /// Turned off, other news.
     Info,
-    /// Orange – something went wrong.
+    /// Something went wrong.
     Error,
-    /// Blue – upload in progress.
+    /// Upload in progress.
     Upload,
 }
 
@@ -158,32 +160,20 @@ pub(crate) fn draw_text(pm: &mut Pixmap, font: &FontVec, size: f32, x: f32, base
     }
 }
 
-fn accent(kind: ToastKind) -> (u8, u8, u8) {
-    match kind {
-        ToastKind::Success => (0x5c, 0xd6, 0x7a),
-        ToastKind::Record => (0xf0, 0x3e, 0x3e),
-        ToastKind::Info => (0xc4, 0xc8, 0xd0),
-        ToastKind::Error => (0xf5, 0xa6, 0x23),
-        ToastKind::Upload => (0x3d, 0x9b, 0xff),
-    }
+fn icon_color(kind: ToastKind, p: &Palette) -> (u8, u8, u8) {
+    rgb(match kind {
+        ToastKind::Success | ToastKind::Upload => p.accent,
+        ToastKind::Record => theme::RECORD,
+        ToastKind::Info => p.dim,
+        ToastKind::Error => p.warning,
+    })
 }
 
-fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> tiny_skia::Path {
-    let mut pb = PathBuilder::new();
-    pb.move_to(x + r, y);
-    pb.line_to(x + w - r, y);
-    pb.quad_to(x + w, y, x + w, y + r);
-    pb.line_to(x + w, y + h - r);
-    pb.quad_to(x + w, y + h, x + w - r, y + h);
-    pb.line_to(x + r, y + h);
-    pb.quad_to(x, y + h, x, y + h - r);
-    pb.line_to(x, y + r);
-    pb.quad_to(x, y, x + r, y);
-    pb.close();
-    pb.finish().unwrap()
+fn rgb(c: egui::Color32) -> (u8, u8, u8) {
+    (c.r(), c.g(), c.b())
 }
 
-/// Thin line icon in the accent colour, centred on (cx, cy), roughly 18 px.
+/// Thin line icon, centred on (cx, cy), roughly 18 px.
 fn draw_icon(pm: &mut Pixmap, kind: ToastKind, cx: f32, cy: f32, rgb: (u8, u8, u8), alpha: f32) {
     let mut paint = Paint::default();
     paint.anti_alias = true;
@@ -248,31 +238,18 @@ fn draw_icon(pm: &mut Pixmap, kind: ToastKind, cx: f32, cy: f32, rgb: (u8, u8, u
     }
 }
 
-/// Flat, compact game-overlay style: dark panel with square-ish corners, a full-height accent
-/// edge on the left and a thin line icon. `alpha` fades, `dx` slides the panel in from the right.
-fn render(t: &Toast, fonts: &Fonts, alpha: f32, dx: f32) -> Vec<u8> {
+/// Flat panel in the colours of the desktop. `alpha` fades, `dx` slides it in from the right.
+fn render(t: &Toast, fonts: &Fonts, p: &Palette, alpha: f32, dx: f32) -> Vec<u8> {
     let mut pm = Pixmap::new(W, H).unwrap();
-    let a = accent(t.kind);
     let (w, h) = (W as f32, H as f32);
-    let card = rounded_rect(dx + 0.5, 0.5, w - 1.0, h - 1.0, 3.0);
-    let mut paint = Paint::default();
-    paint.anti_alias = true;
-    paint.set_color(Color::from_rgba8(0x0b, 0x0c, 0x0f, (240.0 * alpha) as u8));
-    pm.fill_path(&card, &paint, FillRule::Winding, Transform::identity(), None);
-    paint.set_color(Color::from_rgba8(0xff, 0xff, 0xff, (18.0 * alpha) as u8));
-    pm.stroke_path(&card, &paint, &tiny_skia::Stroke { width: 1.0, ..Default::default() }, Transform::identity(), None);
-    // accent edge, clipped to the panel shape
-    let mut mask = tiny_skia::Mask::new(W, H).unwrap();
-    mask.fill_path(&card, FillRule::Winding, true, Transform::identity());
-    paint.set_color(Color::from_rgba8(a.0, a.1, a.2, (255.0 * alpha) as u8));
-    if let Some(edge) = Rect::from_xywh(dx, 0.0, 3.0, h) {
-        pm.fill_rect(edge, &paint, Transform::identity(), Some(&mask));
-    }
-    draw_icon(&mut pm, t.kind, dx + 30.0, h / 2.0, a, alpha);
+    let card = rounded(dx + 0.5, 0.5, w - 1.0, h - 1.0, 6.0);
+    pm.fill_path(&card, &paint(rgb(p.window), (245.0 * alpha) as u8), FillRule::Winding, Transform::identity(), None);
+    pm.stroke_path(&card, &paint(rgb(p.line), (255.0 * alpha) as u8), &tiny_skia::Stroke { width: 1.0, ..Default::default() }, Transform::identity(), None);
+    draw_icon(&mut pm, t.kind, dx + 30.0, h / 2.0, icon_color(t.kind, p), alpha);
     let tx = dx + 54.0;
     let max_w = w - 54.0 - 16.0;
-    draw_text(&mut pm, &fonts.bold, 15.0, tx, 28.0, max_w, &t.title, (0xf4, 0xf5, 0xf7), alpha);
-    draw_text(&mut pm, &fonts.regular, 12.5, tx, 47.0, max_w, &t.body, (0x8f, 0x96, 0xa1), alpha);
+    draw_text(&mut pm, &fonts.bold, 15.0, tx, 28.0, max_w, &t.title, rgb(p.text), alpha);
+    draw_text(&mut pm, &fonts.regular, 12.5, tx, 47.0, max_w, &t.body, rgb(p.dim), alpha);
     // tiny-skia: premultiplied RGBA → wl_shm ARGB8888 (little endian BGRA)
     let mut out = pm.take();
     for px in out.chunks_exact_mut(4) {
@@ -351,6 +328,7 @@ fn shm_buffer(st: &State, qh: &QueueHandle<State>, pixels: &[u8]) -> Result<wl_b
 
 fn run(conn: Connection, mut queue: EventQueue<State>, qh: QueueHandle<State>, mut st: State, rx: Receiver<Toast>, fonts: Fonts) -> Result<()> {
     let mut shown: Option<Shown> = None;
+    let mut palette = Palette::load();
     let mut pending: std::collections::VecDeque<Toast> = Default::default();
     loop {
         // Collect new toasts; they are shown one after another (each at least MIN_SHOW).
@@ -371,6 +349,7 @@ fn run(conn: Connection, mut queue: EventQueue<State>, qh: QueueHandle<State>, m
         let ready = shown.as_ref().map(|s| s.since.elapsed() >= MIN_SHOW + FADE).unwrap_or(true);
         if ready {
             if let Some(t) = pending.pop_front() {
+                palette = Palette::load();
                 if let Some(s) = shown.as_mut() {
                     // Replace the content of the visible toast.
                     s.toast = t;
@@ -433,7 +412,7 @@ fn run(conn: Connection, mut queue: EventQueue<State>, qh: QueueHandle<State>, m
                 let dx = if leaving { (1.0 - phase) * SLIDE * 0.5 } else { (1.0 - phase).powi(3) * SLIDE };
                 let alpha = phase;
                 if !done && (alpha - s.last_alpha).abs() > 0.01 {
-                    let px = render(&s.toast, &fonts, alpha, dx.round());
+                    let px = render(&s.toast, &fonts, &palette, alpha, dx.round());
                     let buf = shm_buffer(&st, &qh, &px)?;
                     s.surface.attach(Some(&buf), 0, 0);
                     s.surface.damage_buffer(0, 0, W as i32, H as i32);
@@ -561,7 +540,7 @@ mod tests {
             ("error", Toast { kind: ToastKind::Error, title: "Saving the clip failed".into(), body: "The encoder exited unexpectedly".into() }),
         ];
         for (name, t) in samples {
-            let mut px = render(&t, &fonts, 1.0, 0.0);
+            let mut px = render(&t, &fonts, &Palette::load(), 1.0, 0.0);
             for c in px.chunks_exact_mut(4) {
                 c.swap(0, 2);
             }
