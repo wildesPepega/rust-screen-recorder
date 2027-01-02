@@ -275,7 +275,9 @@ fn writer_loop(
     let mut scratch: Vec<u8> = Vec::new();
     let mut composed: Vec<u8> = Vec::new();
     let mut last_nv12: Vec<u8> = Vec::new();
+    let mut blender = crate::overlays::Blender::default();
     pace(fps, epoch, &stop, &src, |frame, tick| {
+        let layers = overlays.as_ref().map(|h| h.layers()).unwrap_or_default();
         let buf: &[u8] = match &frame.data {
             FrameData::Cpu(data) => {
                 let base: &[u8] = if frame.width == input.width && frame.height == input.height {
@@ -285,14 +287,12 @@ fn writer_loop(
                     fit_into(frame, data, input.width, input.height, &mut scratch);
                     &scratch
                 };
-                // Software compositing of the video overlays (CPU path).
-                let layers = overlays.as_ref().map(|h| h.layers()).unwrap_or_default();
                 if layers.is_empty() {
                     base
                 } else {
                     composed.clear();
                     composed.extend_from_slice(base);
-                    crate::overlays::blend_cpu(&mut composed, input.width, input.height, &layers);
+                    blender.bgra(&mut composed, input.width, input.height, &layers);
                     &composed
                 }
             }
@@ -308,7 +308,13 @@ fn writer_loop(
                 if last_nv12.is_empty() {
                     return true;
                 }
-                &last_nv12
+                if layers.is_empty() {
+                    &last_nv12
+                } else {
+                    composed.clone_from(&last_nv12);
+                    blender.nv12(&mut composed, input.width, input.height, &layers);
+                    &composed
+                }
             }
         };
         out.write_raw(buf, tick).is_ok()
