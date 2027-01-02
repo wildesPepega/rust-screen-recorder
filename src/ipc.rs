@@ -24,7 +24,7 @@ pub enum Request {
     ReloadConfig,
     /// Window for the capture mode "Window".
     SelectWindow(Purpose, String),
-    /// Open the overlay with a settings tab (replay|recording|general|overlays|games|hotkeys|videos|status).
+    /// Open the overlay with a settings tab (replay|recording|general|overlays|games|fireshare|videos|status).
     OpenSettings(Option<String>),
     /// Upload the last saved clip to FireShare.
     UploadLastClip,
