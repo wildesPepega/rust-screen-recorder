@@ -35,7 +35,7 @@ rust-screen-recorder – instant replay & recording for KDE Plasma
 USAGE:
     rust-screen-recorder                 start the background recorder (shows the overlay if it already runs)
     rust-screen-recorder daemon          run the daemon in the foreground
-    rust-screen-recorder settings [TAB]  open the overlay on a settings tab (general|replay|recording|hotkeys|games|status)
+    rust-screen-recorder settings [TAB]  open the overlay on a settings tab (replay|recording|general|overlays|games|hotkeys|videos|status)
     rust-screen-recorder overlay [TAB]   show the overlay (optionally with a settings tab open)
     rust-screen-recorder ctl <ACTION>    control the running daemon
     rust-screen-recorder install         install the launcher entry (needed once for portal-free capture)
@@ -117,7 +117,8 @@ fn ctl(action: &str) -> Result<()> {
             }
         }
         Response::Status(s) => {
-            println!("target:      {}", s.target);
+            println!("replay of:   {}", s.replay_target);
+            println!("records:     {}", s.recording_target);
             println!("replay:      {}", if s.replay_active { "on" } else { "off" });
             println!("recording:   {}", if s.recording_active { gui::fmt_duration(s.recording_secs) } else { "no".into() });
             println!("game:        {}", s.game.unwrap_or_else(|| "-".into()));

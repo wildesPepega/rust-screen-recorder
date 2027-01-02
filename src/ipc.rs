@@ -1,6 +1,6 @@
 //! Tiny JSON-lines protocol over a Unix socket between the daemon and the GUI / CLI.
 
-use crate::config::{Backend, CaptureMode, Codec};
+use crate::config::{Backend, Codec, Purpose};
 use crate::kwin::WindowInfo;
 use crate::wayland::OutputInfo;
 use anyhow::{anyhow, Result};
@@ -22,9 +22,9 @@ pub enum Request {
     ToggleRecording,
     ToggleOverlay,
     ReloadConfig,
-    SetCaptureMode(CaptureMode),
-    SelectWindow(String),
-    /// Open the overlay with a settings tab (general|replay|recording|hotkeys|games|status).
+    /// Window for the capture mode "Window".
+    SelectWindow(Purpose, String),
+    /// Open the overlay with a settings tab (replay|recording|general|overlays|games|hotkeys|videos|status).
     OpenSettings(Option<String>),
     /// Upload the last saved clip to FireShare.
     UploadLastClip,
@@ -39,10 +39,12 @@ pub struct Status {
     pub replay_secs: u32,
     pub recording_active: bool,
     pub recording_secs: u64,
-    pub capture_mode: Option<CaptureMode>,
-    pub target: String,
+    /// What replay and recording capture, for display.
+    pub replay_target: String,
+    pub recording_target: String,
     pub game: Option<String>,
-    pub selected_window: String,
+    pub replay_window: String,
+    pub recording_window: String,
     pub windows: Vec<WindowInfo>,
     pub outputs: Vec<OutputInfo>,
     pub encoders: Vec<(Codec, Backend)>,

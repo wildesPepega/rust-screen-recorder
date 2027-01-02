@@ -9,7 +9,8 @@ use std::sync::mpsc::{channel, Receiver};
 
 pub fn parse_tab(s: &str) -> Option<Tab> {
     Some(match s {
-        "capture" => Tab::Capture,
+        "capture" => Tab::Home,
+        "videos" => Tab::Videos,
         "general" | "global" => Tab::General,
         "overlay" | "overlays" => Tab::Overlay,
         "replay" => Tab::Replay,
@@ -23,34 +24,53 @@ pub fn parse_tab(s: &str) -> Option<Tab> {
 
 #[derive(PartialEq, Clone, Copy, Debug)]
 pub enum Tab {
-    /// The start page; drawn by the overlay itself.
-    Capture,
-    General,
-    Overlay,
+    /// The tiles, no settings page.
+    Home,
     Replay,
     Recording,
-    Hotkeys,
+    General,
+    Overlay,
     Games,
+    Hotkeys,
+    Videos,
     Status,
 }
 
 impl Tab {
-    /// Navigation, in visual groups.
-    pub const NAV: [&[Tab]; 3] = [
-        &[Tab::Capture],
-        &[Tab::Replay, Tab::Recording, Tab::Overlay, Tab::Games],
-        &[Tab::General, Tab::Hotkeys, Tab::Status],
-    ];
+    /// Pages behind the gear button.
+    pub const SETTINGS: [Tab; 6] = [Tab::General, Tab::Overlay, Tab::Games, Tab::Hotkeys, Tab::Videos, Tab::Status];
+
     pub fn title(self) -> &'static str {
         match self {
-            Tab::Capture => "Capture",
-            Tab::General => "General",
-            Tab::Overlay => "Video overlays",
+            Tab::Home => "",
             Tab::Replay => "Instant Replay",
-            Tab::Recording => "Recording",
-            Tab::Hotkeys => "Hotkeys",
+            Tab::Recording => "Record",
+            Tab::Overlay => "Video overlays",
+            Tab::Videos => "Videos",
+            Tab::General => "General",
             Tab::Games => "Games",
+            Tab::Hotkeys => "Hotkeys",
             Tab::Status => "Status",
+        }
+    }
+}
+
+/// Parts of the replay and recording settings.
+#[derive(Clone, Copy, PartialEq)]
+enum Part {
+    Basics,
+    Video,
+    Audio,
+    FireShare,
+}
+
+impl Part {
+    fn title(self) -> &'static str {
+        match self {
+            Part::Basics => "General",
+            Part::Video => "Video",
+            Part::Audio => "Audio",
+            Part::FireShare => "FireShare",
         }
     }
 }
@@ -74,6 +94,7 @@ pub struct SettingsEditor {
     pub cfg: Config,
     saved: Config,
     tab: Tab,
+    part: Part,
     audio_sources: Vec<AudioDevice>,
     browse: Option<(PathField, Receiver<Option<String>>)>,
     capture_key: Option<KeyField>,
@@ -233,6 +254,7 @@ impl SettingsEditor {
             saved: cfg.clone(),
             cfg,
             tab,
+            part: Part::Basics,
             audio_sources: crate::audio::list_devices(),
             browse: None,
             capture_key: None,
@@ -261,17 +283,12 @@ impl SettingsEditor {
         self.capture_key = None;
         self.stop_previews();
         self.tab = t;
+        self.part = Part::Basics;
     }
 
     /// The configuration as it is on disk.
     pub fn saved(&self) -> &Config {
         &self.saved
-    }
-
-    /// The daemon stores the capture mode itself; saving other settings must not undo that.
-    pub fn capture_mode_changed(&mut self, m: CaptureMode) {
-        self.cfg.general.capture_mode = m;
-        self.saved.general.capture_mode = m;
     }
 
     /// True while a hotkey is being recorded (Esc must not close the overlay then).
@@ -290,8 +307,8 @@ impl SettingsEditor {
         }
     }
 
-    /// Draw the current page and the save bar into `ui`.
-    pub fn show(&mut self, ui: &mut egui::Ui, st: Option<&Status>) {
+    /// Draw the settings of the current page, at most `max_height` high.
+    pub fn show(&mut self, ui: &mut egui::Ui, st: Option<&Status>, max_height: f32) {
         self.poll_browse();
         let ctx = ui.ctx().clone();
         if let Some(field) = self.capture_key {
@@ -309,46 +326,86 @@ impl SettingsEditor {
             }
         }
 
-        let dirty = self.is_dirty();
-        if dirty || !self.info.is_empty() {
-            egui::TopBottomPanel::bottom("settings-bottom").frame(egui::Frame::new().inner_margin(egui::Margin { top: 12, ..Default::default() })).show_inside(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if !dirty {
-                        ui.label(hint(&self.info));
-                        return;
-                    }
-                    ui.label(if self.info.is_empty() { hint("You have unsaved changes.") } else { RichText::new(&self.info).color(palette().negative) });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let p = palette();
-                        if ui.add(egui::Button::new(RichText::new("Save").color(p.on_accent)).fill(p.accent)).clicked() {
-                            self.save();
-                        }
-                        if ui.button("Discard").clicked() {
-                            self.cfg = self.saved.clone();
-                            self.info.clear();
-                        }
-                    });
-                });
-            });
-        }
+        let top = ui.cursor().top();
+        self.tab_strip(ui);
+        let max_height = max_height - (ui.cursor().top() - top);
+        egui::ScrollArea::vertical().id_salt((self.tab.title(), self.part.title())).max_height(max_height).auto_shrink([false, true]).show(ui, |ui| {
+            // Keep the controls clear of the scroll bar.
+            ui.set_max_width(ui.available_width() - 14.0);
+            match self.tab {
+                Tab::Home => {}
+                Tab::Videos => self.videos_tab(ui, st),
+                Tab::General => self.general_tab(ui),
+                Tab::Replay => self.replay_tab(ui, st),
+                Tab::Recording => self.recording_tab(ui, st),
+                Tab::Hotkeys => self.hotkeys_tab(ui),
+                Tab::Games => self.games_tab(ui, st),
+                Tab::Status => self.status_tab(ui, st),
+                Tab::Overlay => self.overlay_tab(ui),
+            }
+        });
+    }
 
-        egui::CentralPanel::default().frame(egui::Frame::new()).show_inside(ui, |ui| {
-            egui::ScrollArea::vertical().id_salt(self.tab.title()).auto_shrink(false).show(ui, |ui| {
-                // Keep the controls clear of the scroll bar.
-                ui.set_max_width(ui.available_width() - 14.0);
-                match self.tab {
-                    Tab::Capture => {}
-                    Tab::General => self.general_tab(ui, st),
-                    Tab::Replay => self.replay_tab(ui, st),
-                    Tab::Recording => self.recording_tab(ui, st),
-                    Tab::Hotkeys => self.hotkeys_tab(ui),
-                    Tab::Games => self.games_tab(ui, st),
-                    Tab::Status => self.status_tab(ui, st),
-                    Tab::Overlay => self.overlay_tab(ui),
+    fn tab_strip(&mut self, ui: &mut egui::Ui) {
+        let parts: &[Part] = match self.tab {
+            Tab::Replay => &[Part::Basics, Part::Video, Part::Audio, Part::FireShare],
+            Tab::Recording => &[Part::Basics, Part::Video, Part::Audio],
+            _ => &[],
+        };
+        if !parts.is_empty() {
+            let names: Vec<_> = parts.iter().map(|p| p.title()).collect();
+            if let Some(i) = strip(ui, &names, self.part.title()) {
+                self.part = parts[i];
+            }
+        } else if Tab::SETTINGS.contains(&self.tab) {
+            if let Some(i) = strip(ui, &Tab::SETTINGS.map(Tab::title), self.tab.title()) {
+                self.open(Tab::SETTINGS[i]);
+            }
+        }
+    }
+
+    /// Is there something for the save bar to show?
+    pub fn has_notice(&self) -> bool {
+        self.is_dirty() || !self.info.is_empty()
+    }
+
+    pub fn save_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            if !self.is_dirty() {
+                ui.label(hint(&self.info));
+                return;
+            }
+            ui.label(if self.info.is_empty() { hint("You have unsaved changes.") } else { RichText::new(&self.info).color(palette().negative) });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let p = palette();
+                if ui.add(egui::Button::new(RichText::new("Save").color(p.on_accent)).fill(p.accent)).clicked() {
+                    self.save();
+                }
+                if ui.button("Discard").clicked() {
+                    self.cfg = self.saved.clone();
+                    self.info.clear();
                 }
             });
         });
     }
+}
+
+/// Row of page names. Returns the index of the one that was clicked.
+fn strip(ui: &mut egui::Ui, names: &[&str], current: &str) -> Option<usize> {
+    let p = palette();
+    let mut clicked = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for (i, name) in names.iter().enumerate() {
+            let on = *name == current;
+            let text = RichText::new(*name).color(if on { p.text } else { p.dim });
+            if ui.add(egui::Button::new(text).fill(if on { p.button_hover } else { egui::Color32::TRANSPARENT })).clicked() && !on {
+                clicked = Some(i);
+            }
+        }
+    });
+    ui.add_space(10.0);
+    clicked
 }
 
 /// Heading between two groups of settings.
@@ -450,6 +507,71 @@ impl SettingsEditor {
             Err(e) => self.info = format!("Could not save: {e:#}"),
         }
     }
+}
+
+/// What is captured for `p`.
+fn source_ui(ui: &mut egui::Ui, p: Purpose, s: &mut CaptureSource, st: Option<&Status>) {
+    form(("source", p == Purpose::Replay)).show(ui, |ui| {
+        ui.label("Capture");
+        ui.vertical(|ui| {
+            ui.horizontal(|ui| {
+                for m in CaptureMode::ALL {
+                    ui.selectable_value(&mut s.capture_mode, m, m.short());
+                }
+            });
+            ui.label(hint(s.capture_mode.label()));
+        });
+        ui.end_row();
+        match s.capture_mode {
+            CaptureMode::Auto | CaptureMode::Desktop => {
+                ui.label("Monitor");
+                let cur = if s.monitor.is_empty() { "Primary monitor".to_string() } else { s.monitor.clone() };
+                ComboBox::from_id_salt("mon").width(300.0).selected_text(cur).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut s.monitor, String::new(), "Primary monitor");
+                    for o in st.iter().flat_map(|s| &s.outputs) {
+                        ui.selectable_value(&mut s.monitor, o.name.clone(), format!("{} – {} ({}×{})", o.name, o.description, o.width, o.height));
+                    }
+                });
+                ui.end_row();
+            }
+            CaptureMode::Window => {
+                ui.label("Window");
+                window_list(ui, p, st);
+                ui.end_row();
+            }
+            CaptureMode::Region => {
+                ui.label("Region");
+                ui.horizontal(|ui| {
+                    ui.add(DragValue::new(&mut s.region_x).prefix("x "));
+                    ui.add(DragValue::new(&mut s.region_y).prefix("y "));
+                    ui.add(DragValue::new(&mut s.region_w).range(16..=16384).prefix("w "));
+                    ui.add(DragValue::new(&mut s.region_h).range(16..=16384).prefix("h "));
+                });
+                ui.end_row();
+            }
+            CaptureMode::Game => {}
+        }
+    });
+}
+
+/// Open windows do not outlive a session, so the choice goes to the recorder and not into the settings.
+fn window_list(ui: &mut egui::Ui, p: Purpose, st: Option<&Status>) {
+    let Some(st) = st else { return };
+    let selected = if p == Purpose::Replay { &st.replay_window } else { &st.recording_window };
+    egui::Frame::new().fill(palette().field).corner_radius(super::theme::RADIUS).inner_margin(6).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("windows").max_height(160.0).auto_shrink([false, true]).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            if st.windows.is_empty() {
+                ui.label(hint("No windows are open."));
+            }
+            for w in &st.windows {
+                let text = format!("{}  ({}×{})", w.caption, w.w, w.h);
+                if ui.add(egui::Button::selectable(w.id == *selected, text).truncate()).on_hover_text(&w.class).clicked() {
+                    send_async(Request::SelectWindow(p, w.id.clone()));
+                }
+            }
+        });
+    });
 }
 
 fn video_ui(ui: &mut egui::Ui, id: &str, v: &mut VideoSettings, st: Option<&Status>) {
@@ -660,31 +782,27 @@ fn key_string(ctx: &egui::Context) -> Option<String> {
 }
 
 impl SettingsEditor {
-    fn general_tab(&mut self, ui: &mut egui::Ui, st: Option<&Status>) {
+    fn general_tab(&mut self, ui: &mut egui::Ui) {
         let g = &mut self.cfg.general;
         form("general").show(ui, |ui| {
-            ui.label("Monitor");
-            let outputs = st.map(|s| s.outputs.clone()).unwrap_or_default();
-            let cur = if g.monitor.is_empty() { "Primary / first monitor".to_string() } else { g.monitor.clone() };
-            ComboBox::from_id_salt("mon").width(300.0).selected_text(cur).show_ui(ui, |ui| {
-                ui.selectable_value(&mut g.monitor, String::new(), "Primary / first monitor");
-                for o in outputs {
-                    ui.selectable_value(&mut g.monitor, o.name.clone(), format!("{} – {} ({}×{})", o.name, o.description, o.width, o.height));
+            ui.label("Colours");
+            ui.horizontal(|ui| {
+                for m in ThemeMode::ALL {
+                    ui.selectable_value(&mut g.theme.mode, m, m.label());
                 }
             });
             ui.end_row();
-
-            if g.capture_mode == CaptureMode::Region {
-                ui.label("Region");
+            if g.theme.mode == ThemeMode::Custom {
+                ui.label("");
                 ui.horizontal(|ui| {
-                    ui.add(DragValue::new(&mut g.region_x).prefix("x "));
-                    ui.add(DragValue::new(&mut g.region_y).prefix("y "));
-                    ui.add(DragValue::new(&mut g.region_w).range(16..=16384).prefix("w "));
-                    ui.add(DragValue::new(&mut g.region_h).range(16..=16384).prefix("h "));
+                    for (name, color) in [("Background", &mut g.theme.background), ("Text", &mut g.theme.text), ("Accent", &mut g.theme.accent)] {
+                        ui.color_edit_button_srgb(color);
+                        ui.label(name);
+                        ui.add_space(8.0);
+                    }
                 });
                 ui.end_row();
             }
-
             ui.label("Mouse cursor");
             ui.checkbox(&mut g.show_cursor, "Show the cursor in captures");
             ui.end_row();
@@ -711,7 +829,13 @@ impl SettingsEditor {
     }
 
     fn replay_tab(&mut self, ui: &mut egui::Ui, st: Option<&Status>) {
-        ui.add_space(2.0);
+        match self.part {
+            Part::Basics => {}
+            Part::Video => return video_ui(ui, "replay-v", &mut self.cfg.replay.video, st),
+            Part::Audio => return audio_ui(ui, "replay-a", &mut self.cfg.replay.audio, &self.audio_sources),
+            Part::FireShare => return self.fireshare_ui(ui),
+        }
+        source_ui(ui, Purpose::Replay, &mut self.cfg.replay.source, st);
         form("replay").show(ui, |ui| {
             let r = &mut self.cfg.replay;
             ui.label("Replay length");
@@ -741,11 +865,6 @@ impl SettingsEditor {
                 if self.cfg.replay.storage == ReplayStorage::Ram { "of RAM" } else { "of disk space" }
             )),
         );
-        section(ui, "Video");
-        video_ui(ui, "replay-v", &mut self.cfg.replay.video, st);
-        section(ui, "Audio");
-        audio_ui(ui, "replay-a", &mut self.cfg.replay.audio, &self.audio_sources);
-        self.fireshare_ui(ui);
     }
 
     fn fireshare_ui(&mut self, ui: &mut egui::Ui) {
@@ -757,7 +876,6 @@ impl SettingsEditor {
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
             }
         }
-        section(ui, "FireShare");
         ui.label(
             hint("Upload clips to your own FireShare server and get a link to share. Create the token in FireShare under Settings → Security → Upload Tokens."),
         );
@@ -1298,14 +1416,60 @@ impl SettingsEditor {
     }
 
     fn recording_tab(&mut self, ui: &mut egui::Ui, st: Option<&Status>) {
-        ui.add_space(2.0);
-        form("rec-paths").show(ui, |ui| {
-            self.path_row(ui, "Save recordings to", PathField::RecordingOut);
+        match self.part {
+            Part::Video => video_ui(ui, "rec-v", &mut self.cfg.recording.video, st),
+            Part::Audio => audio_ui(ui, "rec-a", &mut self.cfg.recording.audio, &self.audio_sources),
+            _ => {
+                source_ui(ui, Purpose::Recording, &mut self.cfg.recording.source, st);
+                form("rec").show(ui, |ui| self.path_row(ui, "Save recordings to", PathField::RecordingOut));
+            }
+        }
+    }
+
+    fn videos_tab(&mut self, ui: &mut egui::Ui, st: Option<&Status>) {
+        let Some(st) = st else { return };
+        let last = std::path::Path::new(&st.last_saved);
+        match last.file_name().filter(|_| last.exists()) {
+            Some(name) => {
+                ui.label(hint("Last saved"));
+                ui.label(name.to_string_lossy());
+                ui.horizontal(|ui| {
+                    if ui.button("Play").clicked() {
+                        super::open_path(last);
+                    }
+                    if st.fireshare_enabled {
+                        if ui.add_enabled(st.has_last_clip, egui::Button::new("Upload")).on_hover_text("Upload the last clip to FireShare").clicked() {
+                            send_async(Request::UploadLastClip);
+                        }
+                        if ui.add_enabled(!st.last_link.is_empty(), egui::Button::new("Copy link")).on_hover_text(&st.last_link).clicked() {
+                            send_async(Request::CopyLastLink);
+                        }
+                    }
+                });
+            }
+            None => {
+                ui.label(hint("Nothing saved since the recorder started."));
+            }
+        }
+        if st.fireshare_enabled && st.uploading {
+            let (label, frac) = match st.upload_phase {
+                0 => ("Preparing upload".to_string(), 0.0),
+                2 => ("Finishing upload".to_string(), 1.0),
+                _ => (format!("Uploading {:.1} of {:.1} MB", st.upload_sent as f64 / 1e6, st.upload_total as f64 / 1e6), st.upload_progress),
+            };
+            let queue = if st.upload_queue > 0 { format!(", {} more waiting", st.upload_queue) } else { String::new() };
+            ui.add_space(6.0);
+            ui.add(egui::ProgressBar::new(frac).desired_height(4.0).corner_radius(2));
+            ui.label(hint(format!("{label}{queue}")));
+        }
+        section(ui, "Folders");
+        ui.horizontal(|ui| {
+            for (text, dir) in [("Open clips folder", &self.saved.replay.output_dir), ("Open recordings folder", &self.saved.recording.output_dir)] {
+                if ui.button(text).clicked() {
+                    super::open_folder(&expand_path(dir));
+                }
+            }
         });
-        section(ui, "Video");
-        video_ui(ui, "rec-v", &mut self.cfg.recording.video, st);
-        section(ui, "Audio");
-        audio_ui(ui, "rec-a", &mut self.cfg.recording.audio, &self.audio_sources);
     }
 
     fn hotkeys_tab(&mut self, ui: &mut egui::Ui) {
@@ -1353,9 +1517,6 @@ impl SettingsEditor {
         form("games").show(ui, |ui| {
             ui.label("Folders");
             ui.checkbox(&mut gs.folder_per_game, "Save clips in a folder named after the game");
-            ui.end_row();
-            ui.label("Game exit");
-            ui.checkbox(&mut gs.stop_recording_on_exit, "Stop and save the recording when the game closes");
             ui.end_row();
             ui.label("Fullscreen");
             ui.checkbox(&mut gs.fullscreen_is_game, "Treat any fullscreen window as a game");
@@ -1425,8 +1586,11 @@ impl SettingsEditor {
                 ui.label(RichText::new("Not granted. Restart the app once.").color(palette().negative));
             }
             ui.end_row();
-            ui.label("Target");
-            ui.label(&st.target);
+            ui.label("Replay captures");
+            ui.label(&st.replay_target);
+            ui.end_row();
+            ui.label("Recording captures");
+            ui.label(&st.recording_target);
             ui.end_row();
             ui.label("Video path");
             ui.label(if st.video_path.is_empty() { "Idle" } else { &st.video_path });

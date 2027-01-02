@@ -1,17 +1,16 @@
-//! Full-screen, translucent in-game overlay (toggled with Alt+Z by default) with one window in it:
-//! navigation on the left, the capture controls or a settings page on the right.
+//! Full-screen, translucent in-game overlay (toggled with Alt+Z by default): one large tile for each
+//! of the two functions, a click opens its menu. Settings pages replace the tiles.
 
 use super::settings::{SettingsEditor, Tab};
 use super::theme::{self, bold, hint, palette};
 use super::{fmt_duration, send_async, StatusPoller};
-use crate::config::{expand_path, CaptureMode, Config};
+use crate::config::{expand_path, Purpose, ThemeSettings};
 use crate::ipc::{Request, Status};
-use egui::{Align, Button, Color32, CornerRadius, Frame, Layout, Margin, RichText, Stroke, Ui, Vec2};
-use std::path::Path;
+use egui::{Align2, Color32, CornerRadius, FontId, Frame, Margin, Pos2, Rect, RichText, Shape, Stroke, StrokeKind, Ui, Vec2};
 use std::time::Duration;
 
 pub fn run(tab: Option<&str>) -> anyhow::Result<()> {
-    let tab = tab.and_then(super::settings::parse_tab).unwrap_or(Tab::Capture);
+    let tab = tab.and_then(super::settings::parse_tab).unwrap_or(Tab::Home);
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(crate::kwin::OVERLAY_TITLE)
@@ -27,10 +26,12 @@ pub fn run(tab: Option<&str>) -> anyhow::Result<()> {
         opts,
         Box::new(move |cc| {
             theme::apply(&cc.egui_ctx);
+            let editor = SettingsEditor::new(tab);
             Ok(Box::new(Overlay {
                 poller: StatusPoller::start(cc.egui_ctx.clone(), Duration::from_millis(350)),
-                show_windows: false,
-                editor: SettingsEditor::new(tab),
+                menu: None,
+                theme: editor.cfg.general.theme.clone(),
+                editor,
             }))
         }),
     )
@@ -39,242 +40,321 @@ pub fn run(tab: Option<&str>) -> anyhow::Result<()> {
 
 struct Overlay {
     poller: StatusPoller,
-    show_windows: bool,
+    /// Tile whose menu is open.
+    menu: Option<Purpose>,
     editor: SettingsEditor,
+    /// Theme on screen: changes show before they are saved.
+    theme: ThemeSettings,
 }
 
-const SIDEBAR_W: f32 = 190.0;
+const HEADER_H: f32 = 72.0;
+const ROW_H: f32 = 46.0;
+const GAP: f32 = 12.0;
+const ROUND: u8 = 10;
 
-/// Navigation entry: text only, the current page is filled.
-fn nav_item(ui: &mut Ui, selected: bool, text: &str) -> bool {
-    let p = palette();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), egui::Sense::click());
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, text));
-    if selected || resp.hovered() || resp.has_focus() {
-        ui.painter().rect_filled(rect, theme::RADIUS, if selected { p.button_hover } else { p.button });
+#[derive(Clone, Copy, PartialEq)]
+enum Icon {
+    Replay,
+    Record,
+    Gear,
+    Start,
+    Stop,
+    Power,
+    Save,
+    Folder,
+    Back,
+    Close,
+}
+
+/// Draws into a square with the half side length `r`.
+fn draw_icon(painter: &egui::Painter, icon: Icon, c: Pos2, r: f32, color: Color32, dot: Color32) {
+    let at = |x: f32, y: f32| c + Vec2::new(x, y) * r;
+    let line = Stroke::new((r * 0.17).max(2.0), color);
+    // Degrees, clockwise from the right.
+    let on_circle = |deg: f32, radius: f32| at(radius * deg.to_radians().cos(), radius * deg.to_radians().sin());
+    let path = |points: Vec<Pos2>| {
+        for end in [points[0], points[points.len() - 1]] {
+            painter.circle_filled(end, line.width / 2.0, color);
+        }
+        painter.add(Shape::line(points, line));
+    };
+    let arc = |from: f32, to: f32, radius: f32| path((0..=48).map(|i| on_circle(from + (to - from) * i as f32 / 48.0, radius)).collect());
+    let polygon = |points: Vec<Pos2>| {
+        painter.add(Shape::convex_polygon(points, color, Stroke::NONE));
+    };
+    match icon {
+        Icon::Replay => {
+            for start in [-82.0, 38.0, 158.0] {
+                let tip = start + 104.0;
+                arc(start, tip - 20.0, 0.9);
+                polygon(vec![on_circle(tip - 22.0, 1.13), on_circle(tip, 0.9), on_circle(tip - 22.0, 0.67)]);
+            }
+            painter.circle_filled(c, r * 0.42, dot);
+        }
+        Icon::Record => {
+            arc(90.0, 330.0, 0.9);
+            painter.circle_filled(c, r * 0.42, dot);
+        }
+        Icon::Gear => {
+            painter.circle_stroke(c, r * 0.55, Stroke::new(r * 0.32, color));
+            for i in 0..8 {
+                let a = i as f32 * 45.0;
+                polygon(vec![on_circle(a - 17.0, 0.66), on_circle(a - 11.0, 1.0), on_circle(a + 11.0, 1.0), on_circle(a + 17.0, 0.66)]);
+            }
+        }
+        Icon::Start => polygon(vec![at(-0.6, -0.85), at(0.85, 0.0), at(-0.6, 0.85)]),
+        Icon::Stop => {
+            painter.rect_filled(Rect::from_center_size(c, Vec2::splat(r * 1.4)), 2.0, color);
+        }
+        Icon::Power => {
+            arc(-50.0, 230.0, 0.8);
+            path(vec![at(0.0, -1.0), at(0.0, -0.1)]);
+        }
+        Icon::Save => {
+            path(vec![at(0.0, -0.9), at(0.0, 0.25)]);
+            path(vec![at(-0.45, -0.2), at(0.0, 0.25), at(0.45, -0.2)]);
+            path(vec![at(-0.85, 0.35), at(-0.85, 0.85), at(0.85, 0.85), at(0.85, 0.35)]);
+        }
+        Icon::Folder => path(vec![at(-0.9, 0.7), at(-0.9, -0.7), at(-0.25, -0.7), at(0.0, -0.4), at(0.9, -0.4), at(0.9, 0.7), at(-0.9, 0.7)]),
+        Icon::Back => {
+            path(vec![at(-0.1, -0.7), at(-0.8, 0.0), at(-0.1, 0.7)]);
+            path(vec![at(-0.8, 0.0), at(0.85, 0.0)]);
+        }
+        Icon::Close => {
+            path(vec![at(-0.7, -0.7), at(0.7, 0.7)]);
+            path(vec![at(0.7, -0.7), at(-0.7, 0.7)]);
+        }
     }
-    let color = if selected || resp.hovered() { p.text } else { p.dim };
-    ui.painter().text(rect.left_center() + Vec2::new(12.0, 0.0), egui::Align2::LEFT_CENTER, text, egui::FontId::proportional(14.0), color);
+}
+
+/// One line of text centred on `center`, shortened to `width`.
+fn centered(ui: &Ui, text: RichText, center: Pos2, width: f32, color: Color32) {
+    let galley = egui::WidgetText::from(text).into_galley(ui, Some(egui::TextWrapMode::Truncate), width, egui::TextStyle::Body);
+    ui.painter().galley(center - galley.size() / 2.0, galley, color);
+}
+
+fn clickable(ui: &Ui, rect: Rect, name: &str) -> egui::Response {
+    let resp = ui.interact(rect, ui.id().with(name), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name));
+    resp
+}
+
+fn icon_button(ui: &Ui, rect: Rect, icon: Icon, name: &str, fill: Color32) -> bool {
+    let p = palette();
+    let resp = clickable(ui, rect, name).on_hover_text(name);
+    let hot = resp.hovered() || resp.has_focus();
+    ui.painter().rect_filled(rect, CornerRadius::same(ROUND), if hot { p.button_hover } else { fill });
+    draw_icon(ui.painter(), icon, rect.center(), rect.width() * 0.2, p.text, p.text);
     resp.clicked()
 }
 
-/// Button in a signal colour, for the one action that matters most in its place.
-fn filled_button(ui: &mut Ui, text: &str, fill: Color32, color: Color32, enabled: bool) -> egui::Response {
-    let b = if enabled { Button::new(RichText::new(text).color(color)).fill(fill) } else { Button::new(text) };
-    ui.add_enabled(enabled, b)
+struct Row {
+    icon: Icon,
+    text: &'static str,
+    key: String,
+    action: Action,
 }
 
-/// One function of the recorder: name and state on the left, its actions on the right.
-fn control_row(ui: &mut Ui, title: &str, state: RichText, actions: impl FnOnce(&mut Ui)) {
-    ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 4.0;
-            ui.label(bold(title, 16.0));
-            ui.label(state);
-        });
-        ui.with_layout(Layout::right_to_left(Align::Center), actions);
-    });
-}
-
-fn divider(ui: &mut Ui) {
-    ui.add_space(10.0);
-    ui.separator();
-    ui.add_space(10.0);
+#[derive(Clone)]
+enum Action {
+    Send(Request),
+    OpenFolder(String),
+    Settings(Tab),
 }
 
 impl Overlay {
-    fn sidebar(&mut self, ui: &mut Ui) {
-        ui.spacing_mut().item_spacing.y = 2.0;
-        for (i, group) in Tab::NAV.iter().enumerate() {
-            if i > 0 {
-                ui.add_space(14.0);
-            }
-            for t in *group {
-                if nav_item(ui, self.editor.tab() == *t, t.title()) {
-                    self.editor.open(*t);
+    fn rows(&self, of: Purpose, st: &Status) -> Vec<Row> {
+        let cfg = self.editor.saved();
+        let keys = &cfg.hotkeys;
+        let row = |icon, text, key: &str, action| Row { icon, text, key: key.into(), action };
+        match of {
+            Purpose::Replay => {
+                let mut rows = vec![];
+                if st.replay_active {
+                    rows.push(row(Icon::Save, "Save clip", &keys.save_replay, Action::Send(Request::SaveReplay)));
                 }
+                let toggle = if st.replay_active { "Turn off" } else { "Turn on" };
+                rows.push(row(Icon::Power, toggle, &keys.toggle_replay, Action::Send(Request::ToggleReplay)));
+                rows.push(row(Icon::Folder, "Open folder", "", Action::OpenFolder(cfg.replay.output_dir.clone())));
+                rows.push(row(Icon::Gear, "Settings", "", Action::Settings(Tab::Replay)));
+                rows
+            }
+            Purpose::Recording => {
+                let (icon, text) = if st.recording_active { (Icon::Stop, "Stop and save") } else { (Icon::Start, "Start") };
+                vec![
+                    row(icon, text, &keys.toggle_recording, Action::Send(Request::ToggleRecording)),
+                    row(Icon::Folder, "Open folder", "", Action::OpenFolder(cfg.recording.output_dir.clone())),
+                    row(Icon::Gear, "Settings", "", Action::Settings(Tab::Recording)),
+                ]
             }
         }
-        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-            if ui.add_sized([ui.available_width(), 30.0], Button::new("Close")).on_hover_text("Esc").clicked() {
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-        });
     }
 
-    fn capture_page(&mut self, ui: &mut Ui, st: &Status) {
+    fn header(&mut self, ui: &mut Ui, area: Rect) {
         let p = palette();
-        let cfg = self.editor.saved().clone();
-        if !st.screencast_available {
-            ui.label(RichText::new("KWin has not granted screen capture yet. Restart the app once after installing.").color(p.negative));
-            divider(ui);
+        let bar = Rect::from_min_size(area.min, Vec2::new(area.width(), HEADER_H));
+        ui.painter().rect_filled(bar, CornerRadius::ZERO, p.window.gamma_multiply(0.94));
+        centered(ui, bold("Rust Screen Recorder", 24.0), bar.center(), bar.width() - 160.0, p.text);
+        let close = Rect::from_center_size(Pos2::new(bar.right() - HEADER_H / 2.0, bar.center().y), Vec2::splat(40.0));
+        if icon_button(ui, close, Icon::Close, "Close", Color32::TRANSPARENT) {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
+    }
 
-        let state = if st.replay_active { format!("On, {} saves the last {} seconds", cfg.hotkeys.save_replay, st.replay_secs) } else { "Off".into() };
-        control_row(ui, "Instant Replay", hint(state).size(14.0), |ui| {
-            if filled_button(ui, "Save clip", p.accent, p.on_accent, st.replay_active).clicked() {
-                send_async(Request::SaveReplay);
+    fn tile(&mut self, ui: &mut Ui, rect: Rect, of: Purpose, st: &Status) {
+        let p = palette();
+        let (title, icon, state, active, target) = match of {
+            Purpose::Replay => {
+                let state = if st.replay_active { format!("On, last {} s", st.replay_secs) } else { "Off".into() };
+                ("Instant Replay", Icon::Replay, state, st.replay_active.then_some(p.accent), &st.replay_target)
             }
-            if ui.button(if st.replay_active { "Turn off" } else { "Turn on" }).clicked() {
-                send_async(Request::ToggleReplay);
+            Purpose::Recording => {
+                let state = if st.recording_active { fmt_duration(st.recording_secs) } else { "Not recording".into() };
+                ("Record", Icon::Record, state, st.recording_active.then_some(p.negative), &st.recording_target)
             }
-        });
-        divider(ui);
-
-        let state = if st.recording_active {
-            RichText::new(format!("Recording, {}", fmt_duration(st.recording_secs))).color(p.negative)
-        } else {
-            hint("Not recording").size(14.0)
         };
-        control_row(ui, "Recording", state, |ui| {
-            let clicked = if st.recording_active {
-                filled_button(ui, "Stop recording", theme::RECORD, Color32::WHITE, true).clicked()
-            } else {
-                ui.button("Start recording").clicked()
-            };
-            if clicked {
-                send_async(Request::ToggleRecording);
-            }
-            ui.label(hint(&cfg.hotkeys.toggle_recording));
-        });
-        divider(ui);
-
-        self.source(ui, st);
-        divider(ui);
-        self.last_clip(ui, st, &cfg);
+        let open = self.menu == Some(of);
+        let resp = clickable(ui, rect, title);
+        let hot = resp.hovered() || resp.has_focus();
+        let fill = if open || hot { p.window } else { p.window.gamma_multiply(0.9) };
+        let border = if open { Stroke::new(2.0_f32, p.accent) } else { Stroke::new(1.0_f32, if hot { p.dim } else { p.line }) };
+        ui.painter().rect(rect, CornerRadius::same(ROUND), fill, border, StrokeKind::Inside);
+        let (x, h, w) = (rect.center().x, rect.height(), rect.width() - 32.0);
+        centered(ui, bold(title, 19.0), Pos2::new(x, rect.top() + h * 0.13), w, p.text);
+        draw_icon(ui.painter(), icon, Pos2::new(x, rect.top() + h * 0.47), h * 0.22, p.text, active.unwrap_or(p.text));
+        centered(ui, RichText::new(state).size(15.0), Pos2::new(x, rect.top() + h * 0.80), w, active.unwrap_or(p.text));
+        centered(ui, hint(target), Pos2::new(x, rect.top() + h * 0.89), w, p.dim);
+        if resp.clicked() {
+            self.menu = if open { None } else { Some(of) };
+        }
     }
 
-    fn source(&mut self, ui: &mut Ui, st: &Status) {
-        let mode = st.capture_mode.unwrap_or(CaptureMode::Auto);
-        ui.label(bold("Source", 16.0));
-        ui.horizontal(|ui| {
-            for m in CaptureMode::ALL {
-                if ui.selectable_label(mode == m, m.short()).on_hover_text(m.label()).clicked() {
-                    if mode != m {
-                        send_async(Request::SetCaptureMode(m));
-                        self.editor.capture_mode_changed(m);
-                    }
-                    self.show_windows = m == CaptureMode::Window;
-                }
-            }
-        });
-        ui.label(hint(format!("Current: {}", st.target)).size(14.0));
-        if !self.show_windows {
-            return;
-        }
-        ui.add_space(4.0);
-        Frame::new().fill(palette().field).corner_radius(CornerRadius::same(theme::RADIUS)).inner_margin(Margin::same(6)).show(ui, |ui| {
-            egui::ScrollArea::vertical().max_height(200.0).auto_shrink([false, true]).show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                if st.windows.is_empty() {
-                    ui.label(hint("No windows are open."));
-                }
-                for w in &st.windows {
-                    let sel = mode == CaptureMode::Window && w.id == st.selected_window;
-                    if ui.add(Button::selectable(sel, format!("{}  ({}×{})", w.caption, w.w, w.h)).truncate()).on_hover_text(&w.class).clicked() {
-                        send_async(Request::SelectWindow(w.id.clone()));
-                        self.editor.capture_mode_changed(CaptureMode::Window);
-                        self.show_windows = false;
-                    }
-                }
-            });
-        });
-    }
-
-    fn last_clip(&mut self, ui: &mut Ui, st: &Status, cfg: &Config) {
-        ui.label(bold("Saved videos", 16.0));
-        let last = Path::new(&st.last_saved);
-        match last.file_name().filter(|_| last.exists()) {
-            Some(name) => {
-                ui.horizontal(|ui| {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if st.fireshare_enabled {
-                            if ui.add_enabled(!st.last_link.is_empty(), Button::new("Copy link")).on_hover_text(&st.last_link).clicked() {
-                                send_async(Request::CopyLastLink);
-                            }
-                            if ui.add_enabled(st.has_last_clip, Button::new("Upload")).on_hover_text("Upload the last clip to FireShare").clicked() {
-                                send_async(Request::UploadLastClip);
-                            }
-                        }
-                        if ui.button("Play").clicked() {
-                            super::open_path(last);
-                        }
-                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            ui.add(egui::Label::new(name.to_string_lossy()).truncate());
-                        });
-                    });
-                });
-            }
-            None => {
-                ui.label(hint("Nothing saved since the recorder started.").size(14.0));
-            }
-        }
-        if st.fireshare_enabled && st.uploading {
-            let (label, frac) = match st.upload_phase {
-                0 => ("Preparing upload".to_string(), 0.0),
-                2 => ("Finishing upload".to_string(), 1.0),
-                _ => (
-                    format!("Uploading {:.1} of {:.1} MB", st.upload_sent as f64 / 1e6, st.upload_total as f64 / 1e6),
-                    st.upload_progress,
-                ),
-            };
-            let queue = if st.upload_queue > 0 { format!(", {} more waiting", st.upload_queue) } else { String::new() };
-            ui.add(egui::ProgressBar::new(frac).desired_height(4.0).corner_radius(2));
-            ui.label(hint(format!("{label}{queue}")));
-        }
-        ui.add_space(2.0);
-        ui.horizontal(|ui| {
-            if ui.button("Open clips folder").clicked() {
-                super::open_folder(&expand_path(&cfg.replay.output_dir));
-            }
-            if ui.button("Open recordings folder").clicked() {
-                super::open_folder(&expand_path(&cfg.recording.output_dir));
-            }
-        });
-    }
-
-    fn window(&mut self, ui: &mut Ui, st: &Status) {
+    fn menu(&mut self, ui: &mut Ui, tile: Rect, of: Purpose, st: &Status) {
         let p = palette();
-        let side = Frame::new()
-            .fill(p.sidebar)
-            .corner_radius(CornerRadius { nw: 6, sw: 6, ne: 0, se: 0 })
-            .inner_margin(Margin::same(10));
-        egui::SidePanel::left("nav").resizable(false).exact_width(SIDEBAR_W).frame(side).show_inside(ui, |ui| self.sidebar(ui));
-        egui::CentralPanel::default().frame(Frame::new().inner_margin(Margin { left: 24, right: 24, top: 20, bottom: 14 })).show_inside(ui, |ui| {
-            ui.label(bold(self.editor.tab().title(), 20.0));
-            ui.add_space(12.0);
-            if self.editor.tab() == Tab::Capture {
-                egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.capture_page(ui, st));
-            } else {
-                self.editor.show(ui, Some(st));
+        let rows = self.rows(of, st);
+        let rect = Rect::from_min_size(tile.left_bottom() + Vec2::new(0.0, GAP), Vec2::new(tile.width(), ROW_H * rows.len() as f32));
+        ui.painter().rect(rect, CornerRadius::same(ROUND), p.window, Stroke::new(1.0_f32, p.line), StrokeKind::Outside);
+        for (i, row) in rows.iter().enumerate() {
+            let r = Rect::from_min_size(rect.min + Vec2::new(0.0, ROW_H * i as f32), Vec2::new(rect.width(), ROW_H));
+            let resp = clickable(ui, r, row.text);
+            if resp.hovered() || resp.has_focus() {
+                ui.painter().rect(r.shrink(3.0), CornerRadius::same(ROUND - 3), p.button, Stroke::new(2.0_f32, p.accent), StrokeKind::Inside);
+            }
+            draw_icon(ui.painter(), row.icon, r.left_center() + Vec2::new(26.0, 0.0), 8.5, p.text, p.text);
+            let font = FontId::new(15.0, egui::FontFamily::Name("bold".into()));
+            ui.painter().text(r.left_center() + Vec2::new(50.0, 0.0), Align2::LEFT_CENTER, row.text, font, p.text);
+            ui.painter().text(r.right_center() - Vec2::new(16.0, 0.0), Align2::RIGHT_CENTER, &row.key, FontId::proportional(13.0), p.dim);
+            if resp.clicked() {
+                match row.action.clone() {
+                    Action::Send(r) => send_async(r),
+                    Action::OpenFolder(dir) => super::open_folder(&expand_path(&dir)),
+                    Action::Settings(tab) => self.editor.open(tab),
+                }
+            }
+        }
+    }
+
+    fn home(&mut self, ui: &mut Ui, area: Rect, st: &Status) {
+        // A click beside the menu closes it. First, so that the tiles lie above it.
+        if ui.interact(area, ui.id().with("background"), egui::Sense::click()).clicked() {
+            self.menu = None;
+        }
+        let side = (area.height() * 0.32).clamp(200.0, 340.0).min((area.width() - 160.0) / 2.0).round();
+        let left = Rect::from_min_size(Pos2::new((area.center().x - side - GAP / 2.0).round(), (area.top() + area.height() * 0.25).round()), Vec2::splat(side));
+        let right = left.translate(Vec2::new(side + GAP, 0.0));
+        let gear = Rect::from_min_size(right.right_bottom() + Vec2::new(GAP, -56.0), Vec2::splat(56.0));
+        self.tile(ui, left, Purpose::Replay, st);
+        self.tile(ui, right, Purpose::Recording, st);
+        if icon_button(ui, gear, Icon::Gear, "Settings for everything else", palette().window.gamma_multiply(0.9)) {
+            self.editor.open(Tab::General);
+        }
+        match self.menu {
+            Some(Purpose::Replay) => self.menu(ui, left, Purpose::Replay, st),
+            Some(Purpose::Recording) => self.menu(ui, right, Purpose::Recording, st),
+            None => {}
+        }
+        if self.editor.has_notice() {
+            let size = Vec2::new(2.0 * side + GAP, 46.0);
+            let rect = Rect::from_center_size(Pos2::new(area.center().x, area.bottom() - 60.0), size);
+            card(ui, rect, |ui| self.editor.save_bar(ui));
+        }
+    }
+
+    fn settings(&mut self, ui: &mut Ui, area: Rect, st: &Status) {
+        let width = (area.width() - 64.0).min(920.0);
+        let top = area.top() + HEADER_H + 28.0;
+        let rect = Rect::from_min_max(Pos2::new((area.center().x - width / 2.0).round(), top), Pos2::new((area.center().x + width / 2.0).round(), area.bottom() - 28.0));
+        card(ui, rect, |ui| {
+            let title = match self.editor.tab() {
+                t if Tab::SETTINGS.contains(&t) => "Settings".to_string(),
+                t => format!("{} settings", t.title()),
+            };
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(Vec2::splat(34.0), egui::Sense::hover());
+                if icon_button(ui, r, Icon::Back, "Back", palette().button) {
+                    self.editor.open(Tab::Home);
+                }
+                ui.add_space(4.0);
+                ui.label(bold(title, 20.0));
+            });
+            ui.add_space(8.0);
+            let reserved = if self.editor.has_notice() { 46.0 } else { 0.0 };
+            let height = ui.max_rect().bottom() - ui.cursor().top() - reserved;
+            if self.editor.tab() != Tab::Home {
+                self.editor.show(ui, Some(st), height.max(80.0));
+            }
+            if self.editor.has_notice() {
+                ui.add_space(8.0);
+                self.editor.save_bar(ui);
             }
         });
     }
-}
 
-impl Overlay {
     fn draw(&mut self, ctx: &egui::Context) {
+        if self.theme != self.editor.cfg.general.theme {
+            self.theme = self.editor.cfg.general.theme.clone();
+            theme::set(ctx, &self.theme);
+        }
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !self.editor.is_capturing_key() {
-            if self.editor.tab() == Tab::Capture {
+            if self.editor.tab() == Tab::Home {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             } else {
-                self.editor.open(Tab::Capture);
+                self.editor.open(Tab::Home);
             }
         }
         let st = self.poller.get();
-        egui::CentralPanel::default().frame(Frame::new().fill(Color32::from_black_alpha(140))).show(ctx, |ui| {
+        egui::CentralPanel::default().frame(Frame::new().fill(Color32::from_black_alpha(130))).show(ctx, |ui| {
             let Some(st) = st else {
                 ui.centered_and_justified(|ui| ui.label(RichText::new("Connecting to the recorder…").size(16.0).color(Color32::WHITE)));
                 return;
             };
-            let p = palette();
             let area = ui.max_rect();
-            let size = Vec2::new((area.width() - 64.0).min(1040.0), (area.height() - 64.0).min(720.0));
-            let rect = egui::Rect::from_center_size(area.center(), size);
-            ui.painter().rect(rect, 6.0, p.window, Stroke::new(1.0_f32, p.line), egui::StrokeKind::Outside);
-            ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| self.window(ui, &st));
+            if self.editor.tab() == Tab::Home {
+                self.home(ui, area, &st);
+            } else {
+                self.settings(ui, area, &st);
+            }
+            self.header(ui, area);
+            if !st.screencast_available && self.editor.tab() == Tab::Home {
+                let rect = Rect::from_center_size(Pos2::new(area.center().x, area.top() + HEADER_H + 44.0), Vec2::new(620.0_f32.min(area.width() - 32.0), 44.0));
+                card(ui, rect, |ui| {
+                    ui.label(RichText::new("KWin has not granted screen capture yet. Restart the app once after installing.").color(palette().negative));
+                });
+            }
         });
     }
+}
+
+/// Panel at the top of `rect`, as high as its content.
+fn card(ui: &mut Ui, rect: Rect, content: impl FnOnce(&mut Ui)) {
+    let p = palette();
+    let pad = if rect.height() > 100.0 { 20.0 } else { 10.0 };
+    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+        Frame::new().fill(p.window).stroke(Stroke::new(1.0_f32, p.line)).corner_radius(ROUND).inner_margin(Margin::same(pad as i8)).show(ui, |ui| {
+            ui.set_width(rect.width() - 2.0 * pad - 2.0);
+            content(ui);
+        });
+    });
 }
 
 impl eframe::App for Overlay {
@@ -290,7 +370,7 @@ impl eframe::App for Overlay {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape};
+    use egui::{Event, Modifiers, PointerButton, RawInput};
 
     struct Ui {
         ctx: egui::Context,
@@ -300,12 +380,17 @@ mod tests {
         time: f64,
     }
 
+    fn ready() -> Status {
+        Status { screencast_available: true, ..Default::default() }
+    }
+
     impl Ui {
         fn new(tab: Tab, status: Status) -> Ui {
             let ctx = egui::Context::default();
             theme::apply(&ctx);
             let poller = StatusPoller { status: std::sync::Arc::new(parking_lot::Mutex::new(Some(status))) };
-            let overlay = Overlay { poller, show_windows: false, editor: SettingsEditor::new(tab) };
+            let editor = SettingsEditor::new(tab);
+            let overlay = Overlay { poller, menu: None, theme: editor.cfg.general.theme.clone(), editor };
             let mut ui = Ui { ctx, overlay, texts: vec![], closed: false, time: 0.0 };
             ui.frame(vec![]);
             ui.frame(vec![]);
@@ -346,31 +431,68 @@ mod tests {
 
     #[test]
     fn unsaved_changes_survive_a_page_change_and_can_be_discarded() {
-        let mut ui = Ui::new(Tab::General, Status::default());
+        let mut ui = Ui::new(Tab::General, ready());
         assert!(!ui.shows("Save"));
-        ui.click("Show the cursor in captures");
+        ui.click("Start in the background when I log in");
         assert!(ui.shows("Save") && ui.shows("Discard"));
         ui.click("Games");
         assert!(ui.overlay.editor.tab() == Tab::Games && ui.shows("Save"));
+        ui.escape();
+        assert!(ui.overlay.editor.tab() == Tab::Home && ui.shows("Save"));
         ui.click("Discard");
         assert!(!ui.shows("Save") && !ui.overlay.editor.is_dirty());
     }
 
     #[test]
     fn escape_returns_to_the_controls_before_it_closes() {
-        let mut ui = Ui::new(Tab::Hotkeys, Status::default());
+        let mut ui = Ui::new(Tab::Hotkeys, ready());
         ui.escape();
-        assert!(ui.overlay.editor.tab() == Tab::Capture && !ui.closed);
+        assert!(ui.overlay.editor.tab() == Tab::Home && !ui.closed);
         ui.escape();
         assert!(ui.closed);
     }
 
     #[test]
-    fn capture_page_shows_what_the_recorder_does() {
-        let mut ui = Ui::new(Tab::Capture, Status { screencast_available: true, ..Default::default() });
-        assert!(ui.shows("Turn on") && ui.shows("Start recording") && ui.shows("Not recording"));
-        *ui.overlay.poller.status.lock() = Some(Status { screencast_available: true, replay_active: true, recording_active: true, recording_secs: 65, ..Default::default() });
+    fn a_tile_opens_its_menu_and_the_menu_its_settings() {
+        for (tile, page, setting) in [("Instant Replay", Tab::Replay, "Replay length"), ("Record", Tab::Recording, "Save recordings to")] {
+            let mut ui = Ui::new(Tab::Home, ready());
+            assert!(!ui.shows("Settings"));
+            ui.click(tile);
+            assert!(ui.shows("Settings") && ui.shows("Open folder"));
+            ui.click(tile);
+            assert!(!ui.shows("Settings"));
+            ui.click(tile);
+            ui.click("Settings");
+            assert!(ui.overlay.editor.tab() == page && ui.shows(setting) && ui.shows("Capture"));
+        }
+    }
+
+    #[test]
+    fn the_source_is_set_separately_for_replay_and_recording() {
+        let mut ui = Ui::new(Tab::Recording, ready());
+        let replay = ui.overlay.editor.cfg.replay.source.clone();
+        ui.click("Region");
+        assert!(ui.overlay.editor.cfg.recording.source.capture_mode == crate::config::CaptureMode::Region);
+        assert!(ui.overlay.editor.cfg.replay.source == replay && ui.shows("Save"));
+    }
+
+    #[test]
+    fn replay_settings_are_split_into_parts() {
+        let mut ui = Ui::new(Tab::Replay, ready());
+        assert!(!ui.shows("Quality preset"));
+        ui.click("Video");
+        assert!(ui.shows("Quality preset") && !ui.shows("Replay length"));
+    }
+
+    #[test]
+    fn tiles_and_menus_show_what_the_recorder_does() {
+        let mut ui = Ui::new(Tab::Home, ready());
+        ui.click("Instant Replay");
+        assert!(ui.shows("Off") && ui.shows("Not recording") && ui.shows("Turn on") && !ui.shows("Save clip"));
+        *ui.overlay.poller.status.lock() = Some(Status { replay_active: true, replay_secs: 60, recording_active: true, recording_secs: 65, ..ready() });
         ui.frame(vec![]);
-        assert!(ui.shows("Turn off") && ui.shows("Stop recording") && ui.shows("Recording, 00:01:05"));
+        assert!(ui.shows("On, last 60 s") && ui.shows("00:01:05") && ui.shows("Save clip") && ui.shows("Turn off"));
+        ui.click("Record");
+        assert!(ui.shows("Stop and save") && !ui.shows("Save clip"));
     }
 }

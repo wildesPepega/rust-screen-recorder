@@ -1,5 +1,6 @@
 pub mod overlay;
 pub mod settings;
+pub mod system_colors;
 pub mod theme;
 
 use crate::ipc::{self, Request, Status};

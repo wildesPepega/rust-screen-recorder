@@ -1,6 +1,6 @@
-//! Shared look of the drawn overlays: the colours of the Plasma desktop, flat shapes.
+//! Shared look of the drawn overlays: the colours of the program, flat shapes.
 
-use crate::gui::theme::Palette;
+use crate::gui::theme::{self, Palette};
 use crate::toast::draw_text;
 use ab_glyph::{Font, FontVec, PxScale, ScaleFont};
 use std::time::{Duration, Instant, SystemTime};
@@ -60,20 +60,16 @@ impl Look {
     }
 }
 
-/// Follows changes of the Plasma colour scheme while an overlay is running.
+/// Follows changes of the colours while an overlay is running.
 pub struct LiveLook {
     pub look: Look,
-    changed: Option<SystemTime>,
+    stamp: Vec<Option<SystemTime>>,
     checked: Instant,
-}
-
-fn scheme_changed() -> Option<SystemTime> {
-    std::fs::metadata(crate::gui::theme::scheme_path()?).and_then(|m| m.modified()).ok()
 }
 
 impl LiveLook {
     pub fn new() -> LiveLook {
-        LiveLook { changed: scheme_changed(), look: Look::load(), checked: Instant::now() }
+        LiveLook { stamp: theme::stamp(), look: Look::load(), checked: Instant::now() }
     }
 
     /// Returns true when the colours are different now.
@@ -82,11 +78,11 @@ impl LiveLook {
             return false;
         }
         self.checked = Instant::now();
-        let changed = scheme_changed();
-        if changed == self.changed {
+        let stamp = theme::stamp();
+        if stamp == self.stamp {
             return false;
         }
-        self.changed = changed;
+        self.stamp = stamp;
         let look = Look::load();
         let different = look != self.look;
         self.look = look;
