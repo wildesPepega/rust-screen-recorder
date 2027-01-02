@@ -105,7 +105,7 @@ ShadowPlay-style instant replay, recording and game capture for **KDE Plasma 6 (
 
   *Settings → General → Colours* switches to a plain dark or light theme or to your own colours.
   This is about colours only: capturing needs KWin, see [Requirements](#requirements).
-- **Tray icon** that shows the state: a dimmed camera when idle, a clock while Instant Replay is on
+- **Tray icon** that shows the state: a dimmed camera when idle, rewind arrows while Instant Replay is on
   (red while also recording), a red record button while only recording. Plasma colours it to match
   the panel. Icons: [Phosphor](https://phosphoricons.com), [MIT License](assets/tray/LICENSE).
 - Desktop notifications and global hotkeys via KGlobalAccel; the hotkeys work while

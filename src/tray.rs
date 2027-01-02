@@ -7,9 +7,9 @@ use tokio::sync::mpsc::UnboundedSender;
 
 const ICONS: [(&str, &str); 4] = [
     ("rust-screen-recorder-tray-idle", include_str!("../assets/tray/rust-screen-recorder-tray-idle.svg")),
-    ("rust-screen-recorder-tray-replay", include_str!("../assets/tray/rust-screen-recorder-tray-replay.svg")),
+    ("rust-screen-recorder-tray-rewind", include_str!("../assets/tray/rust-screen-recorder-tray-rewind.svg")),
     ("rust-screen-recorder-tray-recording", include_str!("../assets/tray/rust-screen-recorder-tray-recording.svg")),
-    ("rust-screen-recorder-tray-replay-recording", include_str!("../assets/tray/rust-screen-recorder-tray-replay-recording.svg")),
+    ("rust-screen-recorder-tray-rewind-recording", include_str!("../assets/tray/rust-screen-recorder-tray-rewind-recording.svg")),
 ];
 
 pub fn icons_dir() -> PathBuf {
@@ -55,9 +55,9 @@ impl ksni::Tray for Tray {
     fn icon_name(&self) -> String {
         match (self.icons.is_some(), self.replay, self.recording) {
             (true, false, false) => "rust-screen-recorder-tray-idle",
-            (true, true, false) => "rust-screen-recorder-tray-replay",
+            (true, true, false) => "rust-screen-recorder-tray-rewind",
             (true, false, true) => "rust-screen-recorder-tray-recording",
-            (true, true, true) => "rust-screen-recorder-tray-replay-recording",
+            (true, true, true) => "rust-screen-recorder-tray-rewind-recording",
             (false, _, true) => "media-record",
             (false, true, false) => "media-playlist-repeat",
             (false, false, false) => "camera-video",
