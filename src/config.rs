@@ -328,6 +328,70 @@ impl CaptureMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ThemeMode {
+    /// The colours of the desktop.
+    System,
+    Dark,
+    Light,
+    Custom,
+}
+
+impl ThemeMode {
+    pub const ALL: [ThemeMode; 4] = [ThemeMode::System, ThemeMode::Dark, ThemeMode::Light, ThemeMode::Custom];
+    pub fn label(self) -> &'static str {
+        match self {
+            ThemeMode::System => "System",
+            ThemeMode::Dark => "Dark",
+            ThemeMode::Light => "Light",
+            ThemeMode::Custom => "Own colours",
+        }
+    }
+}
+
+/// Colours of the overlay, the notifications and the drawn video overlays.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ThemeSettings {
+    pub mode: ThemeMode,
+    /// For `ThemeMode::Custom`.
+    pub background: [u8; 3],
+    pub text: [u8; 3],
+    pub accent: [u8; 3],
+}
+
+impl Default for ThemeSettings {
+    fn default() -> Self {
+        Self { mode: ThemeMode::System, background: [0x20, 0x23, 0x26], text: [0xfc, 0xfc, 0xfc], accent: [0x3d, 0xae, 0xe9] }
+    }
+}
+
+/// What a captured source is used for; both can run at the same time on different sources.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Purpose {
+    Replay,
+    Recording,
+}
+
+/// What is captured.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CaptureSource {
+    pub capture_mode: CaptureMode,
+    /// Wayland output name ("" = first/primary).
+    pub monitor: String,
+    pub region_x: i32,
+    pub region_y: i32,
+    pub region_w: u32,
+    pub region_h: u32,
+}
+
+impl Default for CaptureSource {
+    fn default() -> Self {
+        Self { capture_mode: CaptureMode::Auto, monitor: String::new(), region_x: 0, region_y: 0, region_w: 1280, region_h: 720 }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReplayStorage {
     Ram,
     Disk,
@@ -336,18 +400,12 @@ pub enum ReplayStorage {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GeneralSettings {
-    pub capture_mode: CaptureMode,
-    /// Wayland output name ("" = first/primary).
-    pub monitor: String,
+    pub theme: ThemeSettings,
     pub show_cursor: bool,
     /// In-game overlay notifications (top right, above fullscreen games).
     pub overlay_notifications: bool,
     /// Additional desktop notifications (Plasma notification centre).
     pub notifications: bool,
-    pub region_x: i32,
-    pub region_y: i32,
-    pub region_w: u32,
-    pub region_h: u32,
     pub autostart: bool,
     /// Zero-copy GPU capture + encoding (DMA-BUF → VA-API) when the encoder is VA-API.
     pub zero_copy: bool,
@@ -358,15 +416,10 @@ pub struct GeneralSettings {
 impl Default for GeneralSettings {
     fn default() -> Self {
         Self {
-            capture_mode: CaptureMode::Auto,
-            monitor: String::new(),
+            theme: ThemeSettings::default(),
             show_cursor: false,
             overlay_notifications: true,
             notifications: false,
-            region_x: 0,
-            region_y: 0,
-            region_w: 1280,
-            region_h: 720,
             autostart: false,
             zero_copy: true,
             auto_update: true,
@@ -379,6 +432,7 @@ impl Default for GeneralSettings {
 pub struct ReplaySettings {
     /// Start instant replay automatically (desktop mode: on daemon start, game mode: when a game appears).
     pub auto_start: bool,
+    pub source: CaptureSource,
     pub duration_secs: u32,
     pub storage: ReplayStorage,
     /// Where replay segments are buffered when storage = Disk.
@@ -392,6 +446,7 @@ impl Default for ReplaySettings {
     fn default() -> Self {
         Self {
             auto_start: true,
+            source: CaptureSource::default(),
             duration_secs: 60,
             storage: ReplayStorage::Ram,
             disk_buffer_dir: dirs::cache_dir()
@@ -409,6 +464,7 @@ impl Default for ReplaySettings {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RecordingSettings {
+    pub source: CaptureSource,
     pub output_dir: String,
     pub video: VideoSettings,
     pub audio: AudioSettings,
@@ -417,6 +473,7 @@ pub struct RecordingSettings {
 impl Default for RecordingSettings {
     fn default() -> Self {
         Self {
+            source: CaptureSource::default(),
             output_dir: default_video_dir().join("Recordings").to_string_lossy().into(),
             video: VideoSettings::default(),
             audio: AudioSettings {
@@ -463,8 +520,6 @@ pub struct GameSettings {
     /// Windows smaller than this are never considered games (filters splash screens / launchers).
     pub min_width: u32,
     pub min_height: u32,
-    /// Stop an active recording automatically when the game closes.
-    pub stop_recording_on_exit: bool,
 }
 
 impl Default for GameSettings {
@@ -476,7 +531,6 @@ impl Default for GameSettings {
             fullscreen_is_game: false,
             min_width: 640,
             min_height: 360,
-            stop_recording_on_exit: true,
         }
     }
 }
@@ -779,10 +833,17 @@ pub fn config_path() -> PathBuf {
 }
 
 impl Config {
+    pub fn source(&self, p: Purpose) -> &CaptureSource {
+        match p {
+            Purpose::Replay => &self.replay.source,
+            Purpose::Recording => &self.recording.source,
+        }
+    }
+
     pub fn load() -> Config {
         let p = config_path();
         match std::fs::read_to_string(&p) {
-            Ok(s) => match toml::from_str(&s) {
+            Ok(s) => match Config::parse(&s) {
                 Ok(c) => c,
                 Err(e) => {
                     log::error!("Invalid config {}: {e} – using defaults", p.display());
@@ -791,6 +852,21 @@ impl Config {
             },
             Err(_) => Config::default(),
         }
+    }
+
+    fn parse(s: &str) -> Result<Config, toml::de::Error> {
+        let mut t: toml::Table = toml::from_str(s)?;
+        // Up to v0.5.6 one source in [general] was used for replay and recording.
+        let old = t.get("general").filter(|g| g.get("capture_mode").is_some()).cloned();
+        if let Some(old) = old.and_then(|g| g.try_into::<CaptureSource>().ok()) {
+            for key in ["replay", "recording"] {
+                let section = t.entry(key).or_insert_with(|| toml::Table::new().into());
+                if let Some(section) = section.as_table_mut().filter(|s| !s.contains_key("source")) {
+                    section.insert("source".into(), toml::Value::try_from(&old).expect("plain values"));
+                }
+            }
+        }
+        t.try_into()
     }
 
     pub fn save(&self) -> anyhow::Result<()> {
@@ -816,4 +892,25 @@ pub fn expand_path(p: &str) -> PathBuf {
         }
     }
     PathBuf::from(p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_old_common_source_is_used_for_replay_and_recording() {
+        let c = Config::parse("[general]\ncapture_mode = \"Region\"\nmonitor = \"DP-2\"\nregion_w = 640\n[replay]\nduration_secs = 30\n").unwrap();
+        let want = CaptureSource { capture_mode: CaptureMode::Region, monitor: "DP-2".into(), region_w: 640, ..Default::default() };
+        assert_eq!((&c.replay.source, &c.recording.source, c.replay.duration_secs), (&want, &want, 30));
+    }
+
+    #[test]
+    fn separate_sources_survive_saving() {
+        let mut c = Config::default();
+        c.replay.source.capture_mode = CaptureMode::Game;
+        c.recording.source.capture_mode = CaptureMode::Desktop;
+        let back = Config::parse(&toml::to_string_pretty(&c).unwrap()).unwrap();
+        assert!(back == c);
+    }
 }

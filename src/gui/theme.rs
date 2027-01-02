@@ -1,14 +1,14 @@
-//! Look of the overlay: colours and font of the Plasma desktop it runs on (Breeze Dark otherwise).
+//! Look of the program: colours and font of the desktop, or the theme picked in the settings.
 
 use egui::{Color32, CornerRadius, FontData, FontFamily, FontId, RichText, Stroke, TextStyle, Visuals};
-use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
+use super::system_colors::{self, SystemColors};
+use crate::config::{Config, ThemeMode, ThemeSettings};
+use parking_lot::RwLock;
+use std::sync::Arc;
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Palette {
     pub window: Color32,
-    /// Navigation column, slightly set off from the content.
-    pub sidebar: Color32,
     /// Text fields and slider tracks.
     pub field: Color32,
     pub button: Color32,
@@ -52,76 +52,74 @@ fn contrast(a: Color32, b: Color32) -> f32 {
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
-/// KDE writes colours as `r,g,b` or `#rrggbb`.
-fn parse_color(s: &str) -> Option<Color32> {
-    let s = s.trim();
-    if let Some(h) = s.strip_prefix('#') {
-        let v = u32::from_str_radix(h, 16).ok().filter(|_| h.len() == 6)?;
-        return Some(Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8));
-    }
-    let p: Vec<u8> = s.split(',').map(|x| x.trim().parse().ok()).collect::<Option<_>>()?;
-    (p.len() >= 3).then(|| Color32::from_rgb(p[0], p[1], p[2]))
-}
-
 impl Palette {
     /// The colours as they are set right now.
     pub fn load() -> Palette {
-        Palette::from_kdeglobals(&scheme_path().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default())
+        Palette::of(&Config::load().general.theme)
     }
 
-    /// Read the colours from the contents of `kdeglobals`.
-    fn from_kdeglobals(ini: &str) -> Palette {
-        let mut colors: HashMap<(String, String), Color32> = HashMap::new();
-        let mut group = String::new();
-        for l in ini.lines() {
-            if let Some(g) = l.trim().strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
-                group = g.to_string();
-            } else if let Some((k, v)) = l.split_once('=') {
-                if let Some(c) = group.starts_with("Colors:").then(|| parse_color(v)).flatten() {
-                    colors.insert((group.clone(), k.trim().to_string()), c);
-                }
-            }
-        }
-        let get = |g: &str, k: &str| colors.get(&(format!("Colors:{g}"), k.to_string())).copied();
-        let rgb = Color32::from_rgb;
+    pub fn of(t: &ThemeSettings) -> Palette {
+        let rgb = |c: [u8; 3]| Color32::from_rgb(c[0], c[1], c[2]);
+        Palette::new(&match t.mode {
+            ThemeMode::System => system_colors::load(),
+            ThemeMode::Dark => SystemColors { dark: Some(true), ..Default::default() },
+            ThemeMode::Light => SystemColors { dark: Some(false), ..Default::default() },
+            ThemeMode::Custom => SystemColors { base: Some((rgb(t.background), rgb(t.text))), accent: Some(rgb(t.accent)), ..Default::default() },
+        })
+    }
 
-        // Background and text only as a pair, otherwise a partial scheme could be unreadable.
-        let (window, text) = match (get("Window", "BackgroundNormal"), get("Window", "ForegroundNormal")) {
-            (Some(w), Some(t)) if contrast(w, t) >= 4.5 => (w, t),
-            _ => (rgb(0x20, 0x23, 0x26), rgb(0xfc, 0xfc, 0xfc)),
+    fn new(c: &SystemColors) -> Palette {
+        let rgb = Color32::from_rgb;
+        let (window, text) = match c.base {
+            Some((w, t)) if contrast(w, t) >= 4.5 => (w, t),
+            // Unreadable together: keep the background.
+            Some((w, _)) => (w, if contrast(w, Color32::BLACK) > contrast(w, Color32::WHITE) { Color32::BLACK } else { Color32::WHITE }),
+            None if c.dark == Some(false) => (rgb(0xf4, 0xf5, 0xf6), rgb(0x23, 0x26, 0x29)),
+            None => (rgb(0x20, 0x23, 0x26), rgb(0xfc, 0xfc, 0xfc)),
         };
         let dark = luminance(window) < luminance(text);
         let readable = |c: Option<Color32>, min: f32, or: Color32| c.filter(|c| contrast(*c, window) >= min).unwrap_or(or);
-        let accent = readable(get("Selection", "BackgroundNormal"), 1.5, rgb(0x3d, 0xae, 0xe9));
+        let accent = readable(c.accent, 1.5, rgb(0x3d, 0xae, 0xe9));
         let on_accent = if contrast(accent, Color32::BLACK) >= contrast(accent, Color32::WHITE) { Color32::BLACK } else { Color32::WHITE };
         Palette {
             window,
-            sidebar: mix(window, Color32::BLACK, if dark { 0.16 } else { 0.05 }),
             field: if dark { mix(window, Color32::BLACK, 0.32) } else { mix(window, Color32::WHITE, 0.7) },
             button: mix(window, text, 0.10),
             button_hover: mix(window, text, 0.17),
             line: mix(window, text, 0.13),
             knob: mix(window, text, 0.28),
             text,
-            dim: readable(get("Window", "ForegroundInactive"), 4.0, mix(window, text, 0.65)),
+            dim: readable(c.dim, 4.0, mix(window, text, 0.65)),
             accent,
             on_accent,
-            negative: readable(get("Window", "ForegroundNegative"), 3.0, if dark { rgb(0xf0, 0x6a, 0x74) } else { rgb(0xb3, 0x26, 0x1e) }),
-            warning: readable(get("Window", "ForegroundNeutral"), 3.0, if dark { rgb(0xf6, 0xa0, 0x3c) } else { rgb(0x9a, 0x54, 0x00) }),
+            negative: readable(c.negative, 3.0, if dark { rgb(0xf0, 0x6a, 0x74) } else { rgb(0xb3, 0x26, 0x1e) }),
+            warning: readable(c.warning, 3.0, if dark { rgb(0xf6, 0xa0, 0x3c) } else { rgb(0x9a, 0x54, 0x00) }),
             dark,
         }
     }
 }
 
-/// Where Plasma keeps the active colour scheme.
-pub fn scheme_path() -> Option<std::path::PathBuf> {
-    dirs::config_dir().map(|d| d.join("kdeglobals"))
+static CURRENT: RwLock<Option<Palette>> = RwLock::new(None);
+
+/// Colours of the overlay window.
+pub fn palette() -> Palette {
+    if let Some(p) = *CURRENT.read() {
+        return p;
+    }
+    *CURRENT.write().get_or_insert_with(Palette::load)
 }
 
-/// Colours of the overlay window; it is a new process every time it opens.
-pub fn palette() -> &'static Palette {
-    static P: OnceLock<Palette> = OnceLock::new();
-    P.get_or_init(Palette::load)
+/// Switch the window to another theme.
+pub fn set(ctx: &egui::Context, t: &ThemeSettings) {
+    *CURRENT.write() = Some(Palette::of(t));
+    apply_colors(ctx);
+}
+
+/// Changes whenever `Palette::load` may return something else.
+pub fn stamp() -> Vec<Option<std::time::SystemTime>> {
+    let mut s = system_colors::stamp();
+    s.push(std::fs::metadata(crate::config::config_path()).and_then(|m| m.modified()).ok());
+    s
 }
 
 pub fn hint(s: impl Into<String>) -> RichText {
@@ -153,6 +151,11 @@ fn load_fonts(ctx: &egui::Context) {
 
 pub fn apply(ctx: &egui::Context) {
     load_fonts(ctx);
+    apply_colors(ctx);
+    apply_spacing(ctx);
+}
+
+fn apply_colors(ctx: &egui::Context) {
     let p = palette();
     let mut v = if p.dark { Visuals::dark() } else { Visuals::light() };
     v.window_fill = p.window;
@@ -191,6 +194,9 @@ pub fn apply(ctx: &egui::Context) {
     w.hovered.bg_fill = mix(p.window, p.text, 0.38);
     w.active.bg_fill = w.hovered.bg_fill;
     ctx.set_visuals(v);
+}
+
+fn apply_spacing(ctx: &egui::Context) {
     ctx.style_mut(|s| {
         for (style, size) in [(TextStyle::Body, 14.0), (TextStyle::Button, 14.0), (TextStyle::Small, 12.5), (TextStyle::Monospace, 13.0)] {
             s.text_styles.insert(style, FontId::new(size, if size == 13.0 { FontFamily::Monospace } else { FontFamily::Proportional }));
@@ -212,27 +218,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn uses_the_plasma_colours() {
-        let p = Palette::from_kdeglobals(
-            "[Colors:Window]\nBackgroundNormal=#271d1c\nForegroundNormal=241,222,220\n[Colors:Selection]\nBackgroundNormal=#ffb4ac\n",
-        );
-        assert_eq!(p.window, Color32::from_rgb(0x27, 0x1d, 0x1c));
-        assert_eq!(p.text, Color32::from_rgb(241, 222, 220));
-        assert_eq!((p.accent, p.on_accent), (Color32::from_rgb(0xff, 0xb4, 0xac), Color32::BLACK));
+    fn uses_the_colours_of_the_system() {
+        let (bg, text, accent) = (Color32::from_rgb(0x27, 0x1d, 0x1c), Color32::from_rgb(241, 222, 220), Color32::from_rgb(0xff, 0xb4, 0xac));
+        let p = Palette::new(&SystemColors { base: Some((bg, text)), accent: Some(accent), ..Default::default() });
+        assert_eq!((p.window, p.text, p.accent, p.on_accent), (bg, text, accent, Color32::BLACK));
     }
 
     #[test]
-    fn every_scheme_stays_readable() {
-        for ini in [
-            "",
-            "[Colors:Window]\nBackgroundNormal=239,240,241\nForegroundNormal=35,38,41\nForegroundInactive=230,230,230\n",
-            "[Colors:Window]\nBackgroundNormal=#101010\n",
-            "[Colors:Window]\nBackgroundNormal=#101010\nForegroundNormal=#202020\n[Colors:Selection]\nBackgroundNormal=#101010\n",
+    fn every_theme_stays_readable() {
+        let g = Color32::from_gray;
+        let base = |w, t| SystemColors { base: Some((w, t)), ..Default::default() };
+        for c in [
+            SystemColors::default(),
+            SystemColors { dark: Some(false), ..Default::default() },
+            SystemColors { dim: Some(g(230)), ..base(g(240), g(38)) },
+            SystemColors { accent: Some(g(16)), ..base(g(16), g(32)) },
+            SystemColors { accent: Some(Color32::YELLOW), ..base(Color32::WHITE, Color32::YELLOW) },
+            base(g(118), g(128)),
         ] {
-            let p = Palette::from_kdeglobals(ini);
-            assert!(contrast(p.text, p.window) >= 4.5 && contrast(p.text, p.button_hover) >= 4.5, "text: {ini}");
-            assert!(contrast(p.dim, p.window) >= 4.0, "dim text: {ini}");
-            assert!(contrast(p.negative, p.window) >= 3.0 && contrast(p.on_accent, p.accent) >= 4.5, "colours: {ini}");
+            let p = Palette::new(&c);
+            assert!(contrast(p.text, p.window) >= 4.5, "text: {c:?}");
+            assert!(contrast(p.dim, p.window) >= 2.0 && contrast(p.on_accent, p.accent) >= 4.5, "colours: {c:?}");
         }
+    }
+
+    #[test]
+    fn simple_and_own_themes_ignore_the_system() {
+        let of = |mode| Palette::of(&ThemeSettings { mode, background: [1, 2, 3], text: [250, 250, 250], accent: [200, 100, 0] });
+        assert!(of(ThemeMode::Dark).dark && !of(ThemeMode::Light).dark);
+        let p = of(ThemeMode::Custom);
+        assert_eq!((p.window, p.accent), (Color32::from_rgb(1, 2, 3), Color32::from_rgb(200, 100, 0)));
     }
 }

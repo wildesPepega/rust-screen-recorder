@@ -1,7 +1,7 @@
 //! The background daemon: owns the capture, the encoders, hotkeys, tray and IPC.
 
 use crate::capture::{Capture, FrameSlot, Source};
-use crate::config::{CaptureMode, Config, ReplayStorage};
+use crate::config::{CaptureMode, CaptureSource, Config, Purpose, ReplayStorage};
 use crate::games::{self, GameInfo};
 use crate::hotkeys::{self, HotkeyAction};
 use crate::ipc::{Request, Response, Status};
@@ -37,6 +37,8 @@ struct Recording {
     enc: EncoderSession,
     path: PathBuf,
     game: Option<String>,
+    /// The settings it was started with; changing them does not affect a running recording.
+    settings: CaptureSource,
     source: StreamSource,
     handle: Arc<Source>,
 }
@@ -60,7 +62,8 @@ struct Daemon {
     recording: Option<Recording>,
     windows: Vec<WindowInfo>,
     active_window: String,
-    selected_window: String,
+    replay_window: String,
+    recording_window: String,
     game: Option<(String, GameInfo)>,
     /// (window id, caption) → detection result cache
     detect_cache: HashMap<(String, String), Option<GameInfo>>,
@@ -252,7 +255,8 @@ async fn async_main(update_note: Option<(ToastKind, String, String)>) -> Result<
         recording: None,
         windows: vec![],
         active_window: String::new(),
-        selected_window: String::new(),
+        replay_window: String::new(),
+        recording_window: String::new(),
         game: None,
         detect_cache: HashMap::new(),
         overlay: None,
@@ -296,7 +300,7 @@ async fn async_main(update_note: Option<(ToastKind, String, String)>) -> Result<
     }
 
     // Desktop/Region mode: start replay right away.
-    if d.cfg.replay.auto_start && matches!(d.cfg.general.capture_mode, CaptureMode::Desktop | CaptureMode::Region | CaptureMode::Auto) {
+    if d.cfg.replay.auto_start && matches!(d.cfg.replay.source.capture_mode, CaptureMode::Desktop | CaptureMode::Region | CaptureMode::Auto) {
         if d.blocking(|d| d.start_replay()).await.is_some() {
             let s = format!("Press {} to save the last {} seconds", d.cfg.hotkeys.save_replay, d.cfg.replay.duration_secs);
             d.notify(ToastKind::Success, "Instant Replay on", &s).await;
@@ -470,48 +474,37 @@ impl Daemon {
                 if old.games != self.cfg.games {
                     self.game = None;
                 }
-                // Restart replay with the new settings.
-                let replay_cfg_changed = old.replay != self.cfg.replay
-                    || old.general.capture_mode != self.cfg.general.capture_mode
-                    || old.general.monitor != self.cfg.general.monitor
-                    || old.general.show_cursor != self.cfg.general.show_cursor
-                    || old.general.zero_copy != self.cfg.general.zero_copy;
-                if old.general.capture_mode != self.cfg.general.capture_mode {
-                    self.on_windows_changed().await;
-                }
                 // Overlays can be changed live – the running encoders pick them up.
                 if old.overlays != self.cfg.overlays && (self.replay.is_some() || self.recording.is_some()) {
                     self.overlays.start(&self.cfg.overlays);
                 }
-                if replay_cfg_changed && self.replay.is_some() {
+                // Restart replay with the new settings.
+                let replay_source_changed = old.replay.source != self.cfg.replay.source;
+                let mut start = replay_source_changed && self.cfg.replay.auto_start;
+                if old.replay != self.cfg.replay
+                    || old.general.show_cursor != self.cfg.general.show_cursor
+                    || old.general.zero_copy != self.cfg.general.zero_copy
+                {
+                    start |= self.replay.is_some();
                     self.stop_replay();
+                }
+                if replay_source_changed || old.recording.source != self.cfg.recording.source {
+                    self.on_windows_changed().await;
+                }
+                if start && self.replay.is_none() && self.desired_source(Purpose::Replay).is_ok() {
                     self.blocking(|d| d.start_replay()).await;
                 }
                 return Response::Ok("reloaded".into());
             }
-            Request::SetCaptureMode(m) => {
-                if self.cfg.general.capture_mode != m {
-                    self.cfg.general.capture_mode = m;
-                    let _ = self.cfg.save();
+            Request::SelectWindow(Purpose::Recording, id) => self.recording_window = id,
+            Request::SelectWindow(Purpose::Replay, id) => {
+                self.replay_window = id;
+                if self.cfg.replay.source.capture_mode == CaptureMode::Window {
                     let had_replay = self.replay.is_some();
                     self.stop_replay();
-                    self.on_windows_changed().await;
-                    let auto = self.cfg.replay.auto_start && !matches!(m, CaptureMode::Window);
-                    if (had_replay || auto) && self.replay.is_none() && self.desired_source().is_ok() {
+                    if had_replay || self.cfg.replay.auto_start {
                         self.blocking(|d| d.start_replay()).await;
                     }
-                }
-            }
-            Request::SelectWindow(id) => {
-                self.selected_window = id;
-                if self.cfg.general.capture_mode != CaptureMode::Window {
-                    self.cfg.general.capture_mode = CaptureMode::Window;
-                    let _ = self.cfg.save();
-                }
-                let had_replay = self.replay.is_some();
-                self.stop_replay();
-                if had_replay || self.cfg.replay.auto_start {
-                    self.blocking(|d| d.start_replay()).await;
                 }
             }
             Request::Quit => return Response::Ok("bye".into()),
@@ -520,17 +513,17 @@ impl Daemon {
     }
 
     fn status(&mut self) -> Status {
-        let target = self.target_label();
         let gpu: Vec<bool> = self.replay.iter().map(|r| r.session.enc.gpu).chain(self.recording.iter().map(|r| r.enc.gpu)).collect();
         Status {
             replay_active: self.replay.is_some(),
             replay_secs: self.cfg.replay.duration_secs,
             recording_active: self.recording.is_some(),
             recording_secs: self.recording.as_ref().map(|r| r.enc.started.elapsed().as_secs()).unwrap_or(0),
-            capture_mode: Some(self.cfg.general.capture_mode),
-            target,
+            replay_target: self.target_label(Purpose::Replay),
+            recording_target: self.target_label(Purpose::Recording),
             game: self.game.as_ref().map(|(_, g)| g.name.clone()),
-            selected_window: self.selected_window.clone(),
+            replay_window: self.replay_window.clone(),
+            recording_window: self.recording_window.clone(),
             windows: self
                 .windows
                 .iter()
@@ -565,35 +558,25 @@ impl Daemon {
         }
     }
 
-    fn desktop_label(&self) -> String {
-        if self.cfg.general.monitor.is_empty() {
-            "Desktop (primary monitor)".into()
-        } else {
-            format!("Desktop ({})", self.cfg.general.monitor)
-        }
+    fn selected_window(&self, p: Purpose) -> Option<&WindowInfo> {
+        let id = match p {
+            Purpose::Replay => &self.replay_window,
+            Purpose::Recording => &self.recording_window,
+        };
+        self.windows.iter().find(|w| w.id == *id)
     }
 
-    fn target_label(&self) -> String {
-        match self.cfg.general.capture_mode {
-            CaptureMode::Desktop => self.desktop_label(),
-            CaptureMode::Auto => match &self.game {
-                Some((_, g)) => format!("Auto · Game: {} ({})", g.name, g.source),
-                None => format!("Auto · {}", self.desktop_label()),
-            },
-            CaptureMode::Game => match &self.game {
-                Some((_, g)) => format!("Game: {} ({})", g.name, g.source),
-                None => "Waiting for a game…".into(),
-            },
-            CaptureMode::Window => self
-                .windows
-                .iter()
-                .find(|w| w.id == self.selected_window)
-                .map(|w| format!("Window: {}", w.caption))
-                .unwrap_or_else(|| "No window selected".into()),
-            CaptureMode::Region => {
-                let g = &self.cfg.general;
-                format!("Region {}×{} at {},{}", g.region_w, g.region_h, g.region_x, g.region_y)
-            }
+    fn target_label(&self, p: Purpose) -> String {
+        let s = self.cfg.source(p);
+        let desktop = if s.monitor.is_empty() { "Desktop".to_string() } else { format!("Desktop ({})", s.monitor) };
+        match (s.capture_mode, &self.game) {
+            (CaptureMode::Desktop, _) => desktop,
+            (CaptureMode::Auto, None) => format!("Auto · {desktop}"),
+            (CaptureMode::Auto, Some((_, g))) => format!("Auto · {}", g.name),
+            (CaptureMode::Game, Some((_, g))) => g.name.clone(),
+            (CaptureMode::Game, None) => "Waiting for a game".into(),
+            (CaptureMode::Window, _) => self.selected_window(p).map_or_else(|| "No window selected".into(), |w| w.caption.clone()),
+            (CaptureMode::Region, _) => format!("Region {}×{} at {},{}", s.region_w, s.region_h, s.region_x, s.region_y),
         }
     }
 
@@ -602,8 +585,11 @@ impl Daemon {
     // ------------------------------------------------------------------------------------------
 
     /// What should be captured right now, plus the game name for file naming.
-    fn desired_source(&self) -> Result<(StreamSource, Option<String>)> {
-        let g = &self.cfg.general;
+    fn desired_source(&self, p: Purpose) -> Result<(StreamSource, Option<String>)> {
+        self.resolve_source(self.cfg.source(p), p)
+    }
+
+    fn resolve_source(&self, g: &CaptureSource, p: Purpose) -> Result<(StreamSource, Option<String>)> {
         let desktop = StreamSource::Output(g.monitor.clone());
         Ok(match g.capture_mode {
             CaptureMode::Desktop => (desktop, None),
@@ -611,8 +597,8 @@ impl Daemon {
                 (StreamSource::Region { x: g.region_x, y: g.region_y, w: g.region_w.max(16), h: g.region_h.max(16) }, None)
             }
             CaptureMode::Window => {
-                let Some(w) = self.windows.iter().find(|w| w.id == self.selected_window) else {
-                    return Err(anyhow!("No window selected – pick one in the overlay (Alt+Z)"));
+                let Some(w) = self.selected_window(p) else {
+                    return Err(anyhow!("No window selected – pick one in the settings (Alt+Z)"));
                 };
                 (StreamSource::Window(w.id.clone()), games::detect(w, &self.cfg.games).map(|g| g.name))
             }
@@ -675,12 +661,12 @@ impl Daemon {
 
     /// Planned encoder size: the monitor in Auto/Desktop mode (so switching between the desktop
     /// and a smaller game window keeps full resolution), otherwise the captured source.
-    fn size_hint(&self) -> Option<(u32, u32)> {
-        if !matches!(self.cfg.general.capture_mode, CaptureMode::Auto | CaptureMode::Desktop) {
+    fn size_hint(&self, source: &CaptureSource) -> Option<(u32, u32)> {
+        if !matches!(source.capture_mode, CaptureMode::Auto | CaptureMode::Desktop) {
             return None;
         }
         let outs = self.wl.outputs();
-        let m = &self.cfg.general.monitor;
+        let m = &source.monitor;
         outs.iter()
             .find(|o| !m.is_empty() && &o.name == m)
             .or_else(|| outs.first())
@@ -708,10 +694,10 @@ impl Daemon {
         if self.replay.is_some() {
             return Ok(());
         }
-        let (src, game) = self.desired_source()?;
+        let (src, game) = self.desired_source(Purpose::Replay)?;
         let slot = self.ensure_capture(&src)?;
         let handle = Source::new(slot);
-        let hint = self.size_hint();
+        let hint = self.size_hint(&self.cfg.replay.source);
         let r = &self.cfg.replay;
         let dir = session::replay_buffer_dir(r.storage, &r.disk_buffer_dir);
         if r.storage == ReplayStorage::Ram && !PathBuf::from("/dev/shm").is_dir() {
@@ -741,45 +727,55 @@ impl Daemon {
         self.release_unused();
     }
 
-    /// Point replay (and in Auto mode also the recording) at whatever `desired_source` says now.
-    ///
-    /// Auto mode switches *seamlessly*: the running encoders keep going and only get a new frame
-    /// source, so the replay buffer and the recording continue across desktop ↔ game.
-    async fn retarget(&mut self) -> bool {
-        let Ok((want, game)) = self.desired_source() else {
-            if self.cfg.general.capture_mode != CaptureMode::Auto {
-                self.stop_replay();
-            }
-            return false;
-        };
-        let auto = self.cfg.general.capture_mode == CaptureMode::Auto;
-        if auto {
-            let replay_differs = self.replay.as_ref().is_some_and(|r| r.source != want);
-            let rec_differs = self.recording.as_ref().is_some_and(|r| r.source != want);
-            if replay_differs || rec_differs {
-                let w2 = want.clone();
-                let Some(slot) = self.blocking(move |d| d.ensure_capture(&w2)).await else { return false };
-                if let Some(r) = self.replay.as_mut() {
-                    r.handle.set(slot.clone());
-                    r.source = want.clone();
-                    r.game = game.clone();
-                }
-                if let Some(r) = self.recording.as_mut() {
-                    r.handle.set(slot.clone());
-                    r.source = want.clone();
-                }
-                self.release_unused();
-                log::info!("switched capture seamlessly to {want:?}");
-                return true;
-            }
-            if self.replay.is_none() && self.cfg.replay.auto_start {
-                return self.blocking(|d| d.start_replay()).await.is_some();
-            }
+    /// Point replay and recording at whatever their settings mean now that a game started or ended.
+    /// Returns whether the replay and the recording changed.
+    async fn retarget(&mut self) -> (bool, bool) {
+        let recording = self.retarget_recording().await;
+        let replay = self.retarget_replay().await;
+        self.release_unused();
+        (replay, recording)
+    }
+
+    /// Auto mode switches *seamlessly*: the running encoder keeps going and only gets a new frame
+    /// source, so the recording continues across desktop ↔ game.
+    async fn retarget_recording(&mut self) -> bool {
+        let Some(r) = self.recording.as_ref().filter(|r| r.settings.capture_mode == CaptureMode::Auto) else { return false };
+        let Ok((want, _)) = self.resolve_source(&r.settings, Purpose::Recording) else { return false };
+        if r.source == want {
             return false;
         }
-        // Other modes: restart the replay on the new target.
+        let w2 = want.clone();
+        let Some(slot) = self.blocking(move |d| d.ensure_capture(&w2)).await else { return false };
+        if let Some(r) = self.recording.as_mut() {
+            log::info!("recording switched seamlessly to {want:?}");
+            r.handle.set(slot);
+            r.source = want;
+        }
+        true
+    }
+
+    async fn retarget_replay(&mut self) -> bool {
+        let mode = self.cfg.replay.source.capture_mode;
+        if !matches!(mode, CaptureMode::Auto | CaptureMode::Game) {
+            return false;
+        }
+        let Ok((want, game)) = self.desired_source(Purpose::Replay) else {
+            self.stop_replay();
+            return false;
+        };
         if self.replay.as_ref().is_some_and(|r| r.source == want) {
             return false;
+        }
+        if mode == CaptureMode::Auto && self.replay.is_some() {
+            let w2 = want.clone();
+            let Some(slot) = self.blocking(move |d| d.ensure_capture(&w2)).await else { return false };
+            if let Some(r) = self.replay.as_mut() {
+                log::info!("replay switched seamlessly to {want:?}");
+                r.handle.set(slot);
+                r.source = want;
+                r.game = game;
+            }
+            return true;
         }
         let was_on = self.replay.is_some();
         self.stop_replay();
@@ -822,10 +818,11 @@ impl Daemon {
     }
 
     fn start_recording(&mut self) -> Result<String> {
-        let (src, game) = self.desired_source()?;
+        let settings = self.cfg.recording.source.clone();
+        let (src, game) = self.desired_source(Purpose::Recording)?;
         let slot = self.ensure_capture(&src)?;
         let handle = Source::new(slot);
-        let hint = self.size_hint();
+        let hint = self.size_hint(&settings);
         let rc = &self.cfg.recording;
         let v = rc.video.effective();
         let container = crate::encoders::effective_container(v.codec, v.container);
@@ -835,7 +832,7 @@ impl Daemon {
         let rc = &self.cfg.recording;
         match EncoderSession::spawn("recording", handle.clone(), hint, &v, &rc.audio, &self.encoders, Output::File(path.clone()), ov) {
             Ok(enc) => {
-                self.recording = Some(Recording { enc, path: path.clone(), game: game.clone(), source: src, handle });
+                self.recording = Some(Recording { enc, path: path.clone(), game: game.clone(), settings, source: src, handle });
                 self.last_message = format!("Recording to {}", path.display());
                 Ok(game.unwrap_or_else(|| "Desktop".into()))
             }
@@ -888,16 +885,25 @@ impl Daemon {
         // Drop cache entries for windows that no longer exist.
         let ids: std::collections::HashSet<String> = self.windows.iter().map(|w| w.id.clone()).collect();
         self.detect_cache.retain(|(id, _), _| ids.contains(id));
-        let mode = self.cfg.general.capture_mode;
 
-        // Window-mode: selected window vanished.
-        if mode == CaptureMode::Window && !self.selected_window.is_empty() && !ids.contains(&self.selected_window) {
-            self.selected_window.clear();
+        // Selected windows that vanished.
+        if !self.replay_window.is_empty() && !ids.contains(&self.replay_window) {
+            self.replay_window.clear();
+            if self.cfg.replay.source.capture_mode == CaptureMode::Window {
+                self.stop_replay();
+            }
+        }
+        if !self.recording_window.is_empty() && !ids.contains(&self.recording_window) {
+            self.recording_window.clear();
+        }
+        let recorded = self.recording.as_ref().filter(|r| r.settings.capture_mode == CaptureMode::Window).map(|r| &r.source);
+        if matches!(recorded, Some(StreamSource::Window(id)) if !ids.contains(id)) {
             self.finish_recording("The captured window was closed").await;
-            self.stop_replay();
         }
 
-        if !matches!(mode, CaptureMode::Game | CaptureMode::Auto) {
+        let running = self.recording.as_ref().map(|r| r.settings.capture_mode);
+        let modes = [Some(self.cfg.replay.source.capture_mode), Some(self.cfg.recording.source.capture_mode), running];
+        if !modes.iter().flatten().any(|m| matches!(m, CaptureMode::Game | CaptureMode::Auto)) {
             self.game = None;
             return;
         }
@@ -933,20 +939,23 @@ impl Daemon {
             return;
         }
         // Do not switch away from a game while it is being recorded.
-        if mode == CaptureMode::Game && self.game.is_some() && self.recording.as_ref().is_some_and(|r| matches!(r.source, StreamSource::Window(_))) {
+        if self.game.is_some() && running == Some(CaptureMode::Game) {
             return;
         }
         self.game = Some((id, info.clone()));
         self.last_message = format!("Game detected: {}", info.name);
         let replay_was_on = self.replay.is_some();
-        if self.retarget().await {
-            let body = if replay_was_on && mode == CaptureMode::Auto {
-                let rec = if self.recording.is_some() { " · recording continues" } else { "" };
+        let (replay, recording) = self.retarget().await;
+        if replay {
+            let body = if replay_was_on && self.cfg.replay.source.capture_mode == CaptureMode::Auto {
+                let rec = if recording { " · recording continues" } else { "" };
                 format!("Now capturing the game – replay keeps the desktop part{rec}")
             } else {
                 format!("Instant Replay on · {} saves the last {} s", self.cfg.hotkeys.save_replay, self.cfg.replay.duration_secs)
             };
             self.notify(ToastKind::Success, &info.name, &body).await;
+        } else if recording {
+            self.notify(ToastKind::Record, &info.name, "The recording now shows the game").await;
         } else if self.replay.is_none() {
             self.notify(ToastKind::Info, &info.name, &format!("Game detected · record with {}", self.cfg.hotkeys.toggle_recording)).await;
         }
@@ -955,21 +964,17 @@ impl Daemon {
 
     /// The game window is gone: save its recording, and in Auto mode go back to the desktop.
     async fn on_game_closed(&mut self, name: &str) {
-        let rec_on_game = self.recording.as_ref().is_some_and(|r| matches!(r.source, StreamSource::Window(_)));
-        if rec_on_game && self.cfg.general.capture_mode != CaptureMode::Auto {
-            if self.cfg.games.stop_recording_on_exit || self.cfg.general.capture_mode == CaptureMode::Game {
-                self.finish_recording(&format!("{name} was closed")).await;
-            }
+        if self.recording.as_ref().is_some_and(|r| r.settings.capture_mode == CaptureMode::Game) {
+            self.finish_recording(&format!("{name} was closed")).await;
         }
-        let replay_was_on = self.replay.is_some();
         self.last_message = format!("{name} was closed");
-        if self.cfg.general.capture_mode == CaptureMode::Auto {
-            if self.retarget().await && replay_was_on {
-                let rec = if self.recording.is_some() { " · recording continues" } else { "" };
-                self.notify(ToastKind::Info, "Back to desktop", &format!("{name} closed · replay keeps the game part{rec}")).await;
-            }
-        } else {
-            self.stop_replay();
+        let replay_was_on = self.replay.is_some();
+        let (replay, recording) = self.retarget().await;
+        if replay && replay_was_on {
+            let rec = if recording { " · recording continues" } else { "" };
+            self.notify(ToastKind::Info, "Back to desktop", &format!("{name} closed · replay keeps the game part{rec}")).await;
+        } else if recording {
+            self.notify(ToastKind::Info, "Back to desktop", &format!("{name} closed · recording continues")).await;
         }
         self.update_tray().await;
     }
@@ -980,26 +985,19 @@ impl Daemon {
         // Captures that KWin closed (window gone, output unplugged …).
         let closed: Vec<StreamSource> = self.captures.iter().filter(|c| c.cap.slot.is_closed()).map(|c| c.source.clone()).collect();
         for src in closed {
-            let auto = self.cfg.general.capture_mode == CaptureMode::Auto;
             // The game window may close before KWin's window list update arrives.
-            if let (StreamSource::Window(id), Some((gid, g))) = (&src, &self.game) {
-                if id == gid {
-                    let name = g.name.clone();
-                    self.game = None;
-                    self.on_game_closed(&name).await;
-                    self.release_unused();
-                    continue;
-                }
-            }
-            if auto {
-                self.retarget().await;
+            let closed_game = self.game.as_ref().filter(|(id, _)| src == StreamSource::Window(id.clone())).map(|(_, g)| g.name.clone());
+            if let Some(name) = closed_game {
+                self.game = None;
+                self.on_game_closed(&name).await;
             } else {
-                if self.recording.as_ref().is_some_and(|r| r.source == src) {
-                    self.finish_recording("Capture ended").await;
-                }
-                if self.replay.as_ref().is_some_and(|r| r.source == src) {
-                    self.stop_replay();
-                }
+                self.retarget().await;
+            }
+            if self.recording.as_ref().is_some_and(|r| r.source == src && r.settings.capture_mode != CaptureMode::Auto) {
+                self.finish_recording("Capture ended").await;
+            }
+            if self.replay.as_ref().is_some_and(|r| r.source == src) && self.cfg.replay.source.capture_mode != CaptureMode::Auto {
+                self.stop_replay();
             }
             self.release_unused();
         }
@@ -1142,7 +1140,8 @@ impl Daemon {
     async fn update_tray(&self) {
         if let Some(t) = &self.tray {
             let (rep, rec) = (self.replay.is_some(), self.recording.is_some());
-            let target = self.target_label();
+            let (replay, recording) = (self.target_label(Purpose::Replay), self.target_label(Purpose::Recording));
+            let target = if replay == recording { replay } else { format!("Replay: {replay} · Recording: {recording}") };
             t.update(move |t| {
                 t.replay = rep;
                 t.recording = rec;

@@ -29,6 +29,8 @@ ShadowPlay-style instant replay, recording and game capture for **KDE Plasma 6 (
     recording stays one continuous file. Different sizes and aspect ratios are letterboxed on
     the GPU into a fixed output size (the monitor resolution, or the preset limit).
   - **Game only**, **Desktop**, **Window** and **Region**.
+  - Set separately for Instant Replay and recording, so both can capture different things at the
+    same time.
 - **Clips per game.** Clips are saved to `<output>/<Game name>/…`. The name comes from the launcher's
   library (Steam appmanifest / non-Steam shortcuts, Lutris `GAME_NAME`, Heroic library cache,
   Faugus `games.json`).
@@ -60,7 +62,7 @@ ShadowPlay-style instant replay, recording and game capture for **KDE Plasma 6 (
   - The upload is chunked (8 MB), so it also works behind proxies with body limits; MKV is
     remuxed losslessly to MP4.
   - A toast when an upload starts and one when it finishes (with the link). Live progress is
-    shown on the overlay's Capture page; the CLI shows a text progress bar.
+    shown in the overlay under *Settings → Videos*; the CLI shows a text progress bar.
     Several clips are queued and uploaded one after another.
   - In the overlay: *Upload* / *Copy link* next to the last saved video. CLI: `rust-screen-recorder upload <file> [game]`.
 - **Video overlays** (*Video overlays* page): a 16:9 monitor preview with one slot per
@@ -80,17 +82,27 @@ ShadowPlay-style instant replay, recording and game capture for **KDE Plasma 6 (
     update rate and custom CSS are set per overlay. The settings show the page live; draw a
     cut-out with the mouse, move it, or resize it at its edges and corners (or type exact
     pixels). A page that cannot be reached yet is retried every few seconds.
-  - Keyboard, mouse and controller are drawn in the colours of the Plasma colour scheme; a change
-    of the scheme shows up in a running recording.
+  - Keyboard, mouse and controller are drawn in the colours of the program; a change shows up
+    in a running recording.
 - **In-game notifications:** Instant Replay on/off, clip saved (with the real clip length),
   recording started/saved and game detected. They are drawn on a layer-shell overlay surface above
   fullscreen games, never take focus and let clicks through, and always appear on the primary
   monitor (top right).
-- **Overlay** (Alt+Z) is the whole UI; there is no separate settings window. Every setting exists
-  in exactly one place. The *Capture* page has the controls (save a clip, record, choose the source,
-  last saved video); the other pages hold the settings. Colours and font follow the Plasma colour
-  scheme, light or dark. You never have to leave the game.
-  Tray icon, desktop notifications and global hotkeys via KGlobalAccel; the hotkeys work while
+- **Overlay** (Alt+Z) is the whole UI; there is no separate settings window. There is one tile each
+  for *Instant Replay* and *Record*. A click opens its menu: save a clip, turn on or off, start or
+  stop, open the folder, and the settings of that function. The gear next to the tiles opens
+  everything else. Esc goes back one step. You never have to leave the game.
+- **Colours of your desktop** in the overlay, the notifications and the drawn video overlays, light
+  or dark:
+  - KDE Plasma: the colour scheme. LXQt: its palette.
+  - GNOME, COSMIC, Pantheon: accent colour and light or dark from the desktop portal.
+  - Xfce, Cinnamon, MATE, Budgie, Deepin: the GTK theme, then the portal.
+  - Hyprland, Sway, niri, i3, River and other window managers: your GTK colours (as matugen and
+    similar tools write them), pywal, the GTK theme, then the portal.
+
+  *Settings → General → Colours* switches to a plain dark or light theme or to your own colours.
+  This is about colours only: capturing needs KWin, see [Requirements](#requirements).
+- **Tray icon**, desktop notifications and global hotkeys via KGlobalAccel; the hotkeys work while
   a game has focus.
 
 ## Requirements
