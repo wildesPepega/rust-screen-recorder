@@ -10,8 +10,7 @@ ShadowPlay-style instant replay, recording and game capture for **KDE Plasma 6 (
 |---|---|
 | ![Instant Replay settings](docs/screenshots/settings-replay.png) **Instant Replay settings** | ![Recording settings](docs/screenshots/settings-recording.png) **Recording settings** |
 | ![Video overlays](docs/screenshots/settings-overlay.png) **Video overlays** | ![General](docs/screenshots/settings-general.png) **General** |
-| ![Hotkeys](docs/screenshots/settings-hotkeys.png) **Hotkeys** | ![Games](docs/screenshots/settings-games.png) **Games** |
-| ![Status](docs/screenshots/settings-status.png) **Status** | |
+| ![Games](docs/screenshots/settings-games.png) **Games** | ![Status](docs/screenshots/settings-status.png) **Status** |
 
 ## Highlights
 
@@ -90,8 +89,8 @@ ShadowPlay-style instant replay, recording and game capture for **KDE Plasma 6 (
   monitor (top right).
 - **Overlay** (Alt+Z) is the whole UI; there is no separate settings window. There is one tile each
   for *Instant Replay* and *Record*. A click opens its menu: save a clip, turn on or off, start or
-  stop, open the folder, and the settings of that function. The gear next to the tiles opens
-  everything else. Esc goes back one step. You never have to leave the game.
+  stop, open the folder, and the settings of that function only, including its hotkeys. The gear
+  next to the tiles opens everything else. Settings are one page with groups that fold out. Esc goes back one step. You never have to leave the game.
 - **Colours of your desktop** in the overlay, the notifications and the drawn video overlays, light
   or dark:
   - KDE Plasma: the colour scheme. LXQt: its palette.

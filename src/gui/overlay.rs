@@ -48,7 +48,7 @@ struct Overlay {
 }
 
 const HEADER_H: f32 = 72.0;
-const ROW_H: f32 = 46.0;
+const ROW_H: f32 = 40.0;
 const GAP: f32 = 12.0;
 const ROUND: u8 = 10;
 
@@ -220,9 +220,9 @@ impl Overlay {
         let border = if open { Stroke::new(2.0_f32, p.accent) } else { Stroke::new(1.0_f32, if hot { p.dim } else { p.line }) };
         ui.painter().rect(rect, CornerRadius::same(ROUND), fill, border, StrokeKind::Inside);
         let (x, h, w) = (rect.center().x, rect.height(), rect.width() - 32.0);
-        centered(ui, bold(title, 19.0), Pos2::new(x, rect.top() + h * 0.13), w, p.text);
+        centered(ui, bold(title, 16.0), Pos2::new(x, rect.top() + h * 0.13), w, p.text);
         draw_icon(ui.painter(), icon, Pos2::new(x, rect.top() + h * 0.47), h * 0.22, p.text, active.unwrap_or(p.text));
-        centered(ui, RichText::new(state).size(15.0), Pos2::new(x, rect.top() + h * 0.80), w, active.unwrap_or(p.text));
+        centered(ui, RichText::new(state).size(14.0), Pos2::new(x, rect.top() + h * 0.80), w, active.unwrap_or(p.text));
         centered(ui, hint(target), Pos2::new(x, rect.top() + h * 0.89), w, p.dim);
         if resp.clicked() {
             self.menu = if open { None } else { Some(of) };
@@ -240,10 +240,10 @@ impl Overlay {
             if resp.hovered() || resp.has_focus() {
                 ui.painter().rect(r.shrink(3.0), CornerRadius::same(ROUND - 3), p.button, Stroke::new(2.0_f32, p.accent), StrokeKind::Inside);
             }
-            draw_icon(ui.painter(), row.icon, r.left_center() + Vec2::new(26.0, 0.0), 8.5, p.text, p.text);
-            let font = FontId::new(15.0, egui::FontFamily::Name("bold".into()));
-            ui.painter().text(r.left_center() + Vec2::new(50.0, 0.0), Align2::LEFT_CENTER, row.text, font, p.text);
-            ui.painter().text(r.right_center() - Vec2::new(16.0, 0.0), Align2::RIGHT_CENTER, &row.key, FontId::proportional(13.0), p.dim);
+            draw_icon(ui.painter(), row.icon, r.left_center() + Vec2::new(22.0, 0.0), 7.5, p.text, p.text);
+            let font = FontId::new(14.0, egui::FontFamily::Name("bold".into()));
+            ui.painter().text(r.left_center() + Vec2::new(40.0, 0.0), Align2::LEFT_CENTER, row.text, font, p.text);
+            ui.painter().text(r.right_center() - Vec2::new(12.0, 0.0), Align2::RIGHT_CENTER, &row.key, FontId::proportional(12.5), p.dim);
             if resp.clicked() {
                 match row.action.clone() {
                     Action::Send(r) => send_async(r),
@@ -259,10 +259,10 @@ impl Overlay {
         if ui.interact(area, ui.id().with("background"), egui::Sense::click()).clicked() {
             self.menu = None;
         }
-        let side = (area.height() * 0.32).clamp(200.0, 340.0).min((area.width() - 160.0) / 2.0).round();
-        let left = Rect::from_min_size(Pos2::new((area.center().x - side - GAP / 2.0).round(), (area.top() + area.height() * 0.25).round()), Vec2::splat(side));
+        let side = (area.height() * 0.2).clamp(190.0, 260.0).min((area.width() - 160.0) / 2.0).round();
+        let left = Rect::from_min_size(Pos2::new((area.center().x - side - GAP / 2.0).round(), (area.top() + area.height() * 0.28).round()), Vec2::splat(side));
         let right = left.translate(Vec2::new(side + GAP, 0.0));
-        let gear = Rect::from_min_size(right.right_bottom() + Vec2::new(GAP, -56.0), Vec2::splat(56.0));
+        let gear = Rect::from_min_size(right.right_bottom() + Vec2::new(GAP, -48.0), Vec2::splat(48.0));
         self.tile(ui, left, Purpose::Replay, st);
         self.tile(ui, right, Purpose::Recording, st);
         if icon_button(ui, gear, Icon::Gear, "Settings for everything else", palette().window.gamma_multiply(0.9)) {
@@ -281,9 +281,9 @@ impl Overlay {
     }
 
     fn settings(&mut self, ui: &mut Ui, area: Rect, st: &Status) {
-        let width = (area.width() - 64.0).min(920.0);
+        let width = (area.width() - 64.0).min(680.0);
         let top = area.top() + HEADER_H + 28.0;
-        let rect = Rect::from_min_max(Pos2::new((area.center().x - width / 2.0).round(), top), Pos2::new((area.center().x + width / 2.0).round(), area.bottom() - 28.0));
+        let rect = Rect::from_min_max(Pos2::new((area.center().x - width / 2.0).round(), top), Pos2::new((area.center().x + width / 2.0).round(), (area.bottom() - 28.0).min(top + 600.0)));
         card(ui, rect, |ui| {
             let title = match self.editor.tab() {
                 t if Tab::SETTINGS.contains(&t) => "Settings".to_string(),
@@ -421,7 +421,10 @@ mod tests {
             self.frame(vec![Event::PointerMoved(pos)]);
             self.frame(vec![button(true)]);
             self.frame(vec![button(false)]);
-            self.frame(vec![]);
+            // Until scrolling to an opened group is finished.
+            for _ in 0..6 {
+                self.frame(vec![]);
+            }
         }
 
         fn escape(&mut self) {
@@ -435,8 +438,9 @@ mod tests {
         assert!(!ui.shows("Save"));
         ui.click("Start in the background when I log in");
         assert!(ui.shows("Save") && ui.shows("Discard"));
+        ui.click("General");
         ui.click("Games");
-        assert!(ui.overlay.editor.tab() == Tab::Games && ui.shows("Save"));
+        assert!(ui.shows("Fullscreen") && ui.shows("Save"));
         ui.escape();
         assert!(ui.overlay.editor.tab() == Tab::Home && ui.shows("Save"));
         ui.click("Discard");
@@ -445,7 +449,7 @@ mod tests {
 
     #[test]
     fn escape_returns_to_the_controls_before_it_closes() {
-        let mut ui = Ui::new(Tab::Hotkeys, ready());
+        let mut ui = Ui::new(Tab::Games, ready());
         ui.escape();
         assert!(ui.overlay.editor.tab() == Tab::Home && !ui.closed);
         ui.escape();
@@ -454,7 +458,7 @@ mod tests {
 
     #[test]
     fn a_tile_opens_its_menu_and_the_menu_its_settings() {
-        for (tile, page, setting) in [("Instant Replay", Tab::Replay, "Replay length"), ("Record", Tab::Recording, "Save recordings to")] {
+        for (tile, page, setting) in [("Instant Replay", Tab::Replay, "Replay length"), ("Record", Tab::Recording, "Monitor")] {
             let mut ui = Ui::new(Tab::Home, ready());
             assert!(!ui.shows("Settings"));
             ui.click(tile);
@@ -468,6 +472,26 @@ mod tests {
     }
 
     #[test]
+    fn each_settings_page_shows_only_its_own() {
+        let replay = ["Replay length", "Save clips to", "Save clip", "Turn on / off", "Upload every saved clip to FireShare"];
+        let record = ["Save recordings to", "Start / stop", "Upload every finished recording to FireShare"];
+        let global = ["Overlay hotkey", "Updates"];
+        for (tab, own) in [(Tab::Replay, &replay[..]), (Tab::Recording, &record), (Tab::General, &global)] {
+            let mut ui = Ui::new(tab, ready());
+            let mut shown = vec![];
+            for group in ui.overlay.editor.groups() {
+                ui.overlay.editor.unfold_only(group);
+                ui.frame(vec![]);
+                ui.frame(vec![]);
+                shown.extend(ui.texts.iter().map(|(t, _)| t.clone()));
+            }
+            for text in replay.iter().chain(&record).chain(&global) {
+                assert_eq!(shown.iter().any(|t| t == text), own.contains(text), "{text} on the page {tab:?}");
+            }
+        }
+    }
+
+    #[test]
     fn the_source_is_set_separately_for_replay_and_recording() {
         let mut ui = Ui::new(Tab::Recording, ready());
         let replay = ui.overlay.editor.cfg.replay.source.clone();
@@ -477,11 +501,23 @@ mod tests {
     }
 
     #[test]
-    fn replay_settings_are_split_into_parts() {
+    fn groups_fold_out_and_in() {
         let mut ui = Ui::new(Tab::Replay, ready());
-        assert!(!ui.shows("Quality preset"));
+        assert!(ui.shows("Replay length") && !ui.shows("Turn on / off"));
+        ui.click("Hotkeys");
+        assert!(ui.shows("Replay length") && ui.shows("Turn on / off"));
+        ui.click("Capture");
+        assert!(!ui.shows("Replay length") && ui.shows("Turn on / off"));
+    }
+
+    #[test]
+    fn a_group_that_does_not_fit_scrolls_into_view() {
+        let mut ui = Ui::new(Tab::Replay, ready());
+        ui.overlay.editor.cfg.replay.video.preset = crate::config::Preset::Custom;
+        let y = |ui: &Ui| ui.texts.iter().find(|(t, _)| t == "Video").unwrap().1.y;
+        let before = y(&ui);
         ui.click("Video");
-        assert!(ui.shows("Quality preset") && !ui.shows("Replay length"));
+        assert!(y(&ui) < before - 50.0 && ui.shows("Container"));
     }
 
     #[test]
