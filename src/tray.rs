@@ -2,13 +2,41 @@
 
 use crate::daemon::Event;
 use crate::ipc::Request;
+use std::path::PathBuf;
 use tokio::sync::mpsc::UnboundedSender;
+
+const ICONS: [(&str, &str); 4] = [
+    ("rust-screen-recorder-idle", include_str!("../assets/tray/rust-screen-recorder-idle.svg")),
+    ("rust-screen-recorder-replay", include_str!("../assets/tray/rust-screen-recorder-replay.svg")),
+    ("rust-screen-recorder-recording", include_str!("../assets/tray/rust-screen-recorder-recording.svg")),
+    ("rust-screen-recorder-replay-recording", include_str!("../assets/tray/rust-screen-recorder-replay-recording.svg")),
+];
+
+pub fn icons_dir() -> PathBuf {
+    dirs::data_dir().unwrap_or_else(std::env::temp_dir).join("rust-screen-recorder/icons")
+}
+
+/// Plasma colours the icons to match the panel. Other trays show the colour in the file, so that is
+/// the text colour of the system.
+fn write_icons() -> std::io::Result<PathBuf> {
+    let base = icons_dir();
+    let dir = base.join("hicolor/scalable/status");
+    std::fs::create_dir_all(&dir)?;
+    let text = crate::gui::theme::Palette::of(&Default::default()).text;
+    let text = format!("#{:02x}{:02x}{:02x}", text.r(), text.g(), text.b());
+    for (name, svg) in ICONS {
+        std::fs::write(dir.join(format!("{name}.svg")), svg.replace("#fcfcfc", &text))?;
+    }
+    Ok(base)
+}
 
 pub struct Tray {
     pub tx: UnboundedSender<Event>,
     pub replay: bool,
     pub recording: bool,
     pub target: String,
+    /// None: the icons could not be written, use those of the icon theme.
+    icons: Option<PathBuf>,
 }
 
 impl Tray {
@@ -25,13 +53,19 @@ impl ksni::Tray for Tray {
         "Rust Screen Recorder".into()
     }
     fn icon_name(&self) -> String {
-        if self.recording {
-            "media-record".into()
-        } else if self.replay {
-            "media-playlist-repeat".into()
-        } else {
-            "camera-video".into()
+        match (self.icons.is_some(), self.replay, self.recording) {
+            (true, false, false) => "rust-screen-recorder-idle",
+            (true, true, false) => "rust-screen-recorder-replay",
+            (true, false, true) => "rust-screen-recorder-recording",
+            (true, true, true) => "rust-screen-recorder-replay-recording",
+            (false, _, true) => "media-record",
+            (false, true, false) => "media-playlist-repeat",
+            (false, false, false) => "camera-video",
         }
+        .into()
+    }
+    fn icon_theme_path(&self) -> String {
+        self.icons.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_default()
     }
     fn tool_tip(&self) -> ksni::ToolTip {
         let mut s = vec![];
@@ -113,11 +147,31 @@ impl ksni::Tray for Tray {
 
 pub async fn spawn(tx: UnboundedSender<Event>) -> Option<ksni::Handle<Tray>> {
     use ksni::TrayMethods;
-    match (Tray { tx, replay: false, recording: false, target: String::new() }).spawn().await {
+    // Not on this thread: reading the system colours can wait for the desktop portal.
+    let icons = tokio::task::spawn_blocking(write_icons).await.ok()?.inspect_err(|e| log::warn!("tray icons: {e}")).ok();
+    match (Tray { tx, replay: false, recording: false, target: String::new(), icons }).spawn().await {
         Ok(h) => Some(h),
         Err(e) => {
             log::warn!("tray icon unavailable: {e}");
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ksni::Tray as _;
+
+    #[test]
+    fn every_state_has_its_own_icon() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut names = std::collections::HashSet::new();
+        for (replay, recording) in [(false, false), (true, false), (false, true), (true, true)] {
+            let t = Tray { tx: tx.clone(), replay, recording, target: String::new(), icons: Some(PathBuf::new()) };
+            assert!(ICONS.iter().any(|(n, svg)| *n == t.icon_name() && svg.contains("#fcfcfc")));
+            names.insert(t.icon_name());
+        }
+        assert_eq!(names.len(), ICONS.len());
     }
 }
