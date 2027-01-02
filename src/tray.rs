@@ -5,11 +5,13 @@ use crate::ipc::Request;
 use std::path::PathBuf;
 use tokio::sync::mpsc::UnboundedSender;
 
+/// No dashes in the names: Plasma shortens an unknown name at each dash, and themes like Papirus have
+/// an icon "rust", the logo of the game.
 const ICONS: [(&str, &str); 4] = [
-    ("rust-screen-recorder-tray-idle", include_str!("../assets/tray/rust-screen-recorder-tray-idle.svg")),
-    ("rust-screen-recorder-tray-rewind", include_str!("../assets/tray/rust-screen-recorder-tray-rewind.svg")),
-    ("rust-screen-recorder-tray-recording", include_str!("../assets/tray/rust-screen-recorder-tray-recording.svg")),
-    ("rust-screen-recorder-tray-rewind-recording", include_str!("../assets/tray/rust-screen-recorder-tray-rewind-recording.svg")),
+    ("rustscreenrecorder_idle", include_str!("../assets/tray/rustscreenrecorder_idle.svg")),
+    ("rustscreenrecorder_rewind", include_str!("../assets/tray/rustscreenrecorder_rewind.svg")),
+    ("rustscreenrecorder_recording", include_str!("../assets/tray/rustscreenrecorder_recording.svg")),
+    ("rustscreenrecorder_rewind_recording", include_str!("../assets/tray/rustscreenrecorder_rewind_recording.svg")),
 ];
 
 pub fn icons_dir() -> PathBuf {
@@ -54,10 +56,10 @@ impl ksni::Tray for Tray {
     }
     fn icon_name(&self) -> String {
         match (self.icons.is_some(), self.replay, self.recording) {
-            (true, false, false) => "rust-screen-recorder-tray-idle",
-            (true, true, false) => "rust-screen-recorder-tray-rewind",
-            (true, false, true) => "rust-screen-recorder-tray-recording",
-            (true, true, true) => "rust-screen-recorder-tray-rewind-recording",
+            (true, false, false) => "rustscreenrecorder_idle",
+            (true, true, false) => "rustscreenrecorder_rewind",
+            (true, false, true) => "rustscreenrecorder_recording",
+            (true, true, true) => "rustscreenrecorder_rewind_recording",
             (false, _, true) => "media-record",
             (false, true, false) => "media-playlist-repeat",
             (false, false, false) => "camera-video",
@@ -170,6 +172,7 @@ mod tests {
         for (replay, recording) in [(false, false), (true, false), (false, true), (true, true)] {
             let t = Tray { tx: tx.clone(), replay, recording, target: String::new(), icons: Some(PathBuf::new()) };
             assert!(ICONS.iter().any(|(n, svg)| *n == t.icon_name() && svg.contains("#fcfcfc") && svg.matches("</svg>").count() == 1));
+            assert!(!t.icon_name().contains('-'));
             names.insert(t.icon_name());
         }
         assert_eq!(names.len(), ICONS.len());
