@@ -10,6 +10,7 @@ docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/work" -e CARGO_HOME=/work/targe
     -e CARGO_TARGET_DIR=/work/target/portable/build rsr-build cargo build --release --locked
 rm -rf "dist/$NAME"; mkdir -p "dist/$NAME"
 cp target/portable/build/release/rust-screen-recorder install.sh LICENSE README.md "dist/$NAME/"
+cp assets/tray/LICENSE "dist/$NAME/LICENSE-phosphor-icons"
 (cd dist && tar -czf "$NAME.tar.gz" "$NAME" && sha256sum "$NAME.tar.gz" > "$NAME.tar.gz.sha256")
 rm -rf "dist/$NAME"
 echo "dist/$NAME.tar.gz"

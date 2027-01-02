@@ -43,6 +43,7 @@ rustPlatform.buildRustPackage (finalAttrs: {
     fileset = lib.fileset.unions [
       ../Cargo.toml
       ../Cargo.lock
+      ../assets
       ../build.rs
       ../ffi
       ../protocols
