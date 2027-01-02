@@ -6,8 +6,8 @@ use crate::gui::theme::{self, Palette};
 use eframe::egui::Color32;
 use tokio::sync::mpsc::UnboundedSender;
 
-const IDLE: &str = include_str!("../assets/tray/video-camera-fill.svg");
-const REPLAY: &str = include_str!("../assets/tray/rewind-fill.svg");
+const IDLE: &str = include_str!("../assets/tray/video-camera-bold.svg");
+const REPLAY: &str = include_str!("../assets/tray/video-camera-fill.svg");
 const RECORDING: &str = include_str!("../assets/tray/record-fill.svg");
 
 fn render(svg: &str, color: Color32, opacity: f32, size: u32) -> Option<ksni::Icon> {
