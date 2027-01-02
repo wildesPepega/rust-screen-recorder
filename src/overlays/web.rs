@@ -107,6 +107,8 @@ impl Browser {
                 "--disable-component-update",
                 "--disable-background-networking",
                 "--disable-sync",
+                // Otherwise it asks for the KDE wallet and does not open a page until that is answered.
+                "--password-store=basic",
                 "--disable-default-apps",
                 "--disk-cache-size=1",
                 "--autoplay-policy=no-user-gesture-required",
@@ -225,7 +227,13 @@ impl Browser {
             if (iw, ih) == (w as i64, h as i64) {
                 return Ok(());
             }
-            let win = self.call("Browser.getWindowForTarget", json!({}))?;
+            let Ok(win) = self.call("Browser.getWindowForTarget", json!({})) else {
+                // Chromium 159 has no window without a screen (seen in Brave). Not for every browser:
+                // Vivaldi stops sending pictures with it.
+                let size = json!({ "width": w, "height": h, "deviceScaleFactor": 1, "mobile": false });
+                self.call("Emulation.setDeviceMetricsOverride", size)?;
+                return Ok(());
+            };
             let (bw, bh) = (win["bounds"]["width"].as_i64().unwrap_or(w as i64), win["bounds"]["height"].as_i64().unwrap_or(h as i64));
             let bounds = json!({ "width": (bw + w as i64 - iw).max(64), "height": (bh + h as i64 - ih).max(64) });
             self.call("Browser.setWindowBounds", json!({ "windowId": win["windowId"], "bounds": bounds }))?;
