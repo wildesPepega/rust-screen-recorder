@@ -608,10 +608,12 @@ pub enum OverlayKind {
     Website,
     /// Gamepad input display.
     Controller,
+    /// Now-playing card and lyrics of the music player Oxytide.
+    Oxytide,
 }
 
 impl OverlayKind {
-    pub const ALL: [OverlayKind; 5] = [OverlayKind::None, OverlayKind::Input, OverlayKind::Controller, OverlayKind::Webcam, OverlayKind::Website];
+    pub const ALL: [OverlayKind; 6] = [OverlayKind::None, OverlayKind::Input, OverlayKind::Controller, OverlayKind::Webcam, OverlayKind::Website, OverlayKind::Oxytide];
     pub fn label(self) -> &'static str {
         match self {
             OverlayKind::None => "Empty",
@@ -619,6 +621,7 @@ impl OverlayKind {
             OverlayKind::Webcam => "Webcam",
             OverlayKind::Website => "Website",
             OverlayKind::Controller => "Controller",
+            OverlayKind::Oxytide => "Oxytide",
         }
     }
 }
@@ -729,6 +732,69 @@ impl Default for WebsiteOverlay {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OxytideLyrics {
+    AsInOxytide,
+    On,
+    Off,
+    /// Without the card.
+    Only,
+}
+
+impl OxytideLyrics {
+    pub const ALL: [OxytideLyrics; 4] = [OxytideLyrics::AsInOxytide, OxytideLyrics::On, OxytideLyrics::Off, OxytideLyrics::Only];
+    pub fn label(self) -> &'static str {
+        match self {
+            OxytideLyrics::AsInOxytide => "As in Oxytide",
+            OxytideLyrics::On => "On",
+            OxytideLyrics::Off => "Off",
+            OxytideLyrics::Only => "Only lyrics",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OxytideOverlay {
+    /// Port of the overlay page, as in Oxytide's settings.
+    pub port: u16,
+    /// Overlay theme ("" = the one picked in Oxytide).
+    pub theme: String,
+    pub lyrics: OxytideLyrics,
+}
+
+impl Default for OxytideOverlay {
+    fn default() -> Self {
+        Self { port: 7788, theme: String::new(), lyrics: OxytideLyrics::AsInOxytide }
+    }
+}
+
+impl OxytideOverlay {
+    /// Themes that come with Oxytide.
+    pub const THEMES: [&str; 6] = ["waveform", "fill", "handover", "outline", "sleeve", "classic"];
+
+    pub fn page(&self, corner: Corner) -> (WebsiteOverlay, Option<crate::overlays::web::Fit>) {
+        // The card is about 300 pixels wide; twice as many keep it sharp in the video.
+        let scale = 2;
+        let mut url = format!("http://127.0.0.1:{}/?scale={scale}", self.port);
+        let theme: String = self.theme.chars().filter(|c| matches!(c, 'a'..='z' | '0'..='9' | '-' | '_')).collect();
+        if !theme.is_empty() {
+            url.push_str(&format!("&theme={theme}"));
+        }
+        url.push_str(match self.lyrics {
+            OxytideLyrics::AsInOxytide => "",
+            OxytideLyrics::On => "&lyrics=1",
+            OxytideLyrics::Off => "&lyrics=0",
+            OxytideLyrics::Only => "&show=lyrics",
+        });
+        // With the card at the top the page puts the lyrics below it, so the card stays at the edge.
+        let at_top = matches!(corner, Corner::TopLeft | Corner::TopRight);
+        let custom_css = if at_top { "html body .card { top: 10px; bottom: auto; }".into() } else { String::new() };
+        let page = WebsiteOverlay { url, page_width: 1280, page_height: 720, custom_css, ..Default::default() };
+        (page, Some(crate::overlays::web::Fit { scale, lyrics: self.lyrics == OxytideLyrics::On }))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OverlaySlot {
@@ -742,6 +808,7 @@ pub struct OverlaySlot {
     pub webcam: WebcamOverlay,
     pub website: WebsiteOverlay,
     pub controller: ControllerOverlay,
+    pub oxytide: OxytideOverlay,
 }
 
 impl Default for OverlaySlot {
@@ -755,6 +822,7 @@ impl Default for OverlaySlot {
             webcam: WebcamOverlay::default(),
             website: WebsiteOverlay::default(),
             controller: ControllerOverlay::default(),
+            oxytide: OxytideOverlay::default(),
         }
     }
 }

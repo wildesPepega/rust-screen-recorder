@@ -81,6 +81,10 @@ ShadowPlay-style instant replay, recording and game capture for **KDE Plasma 6 (
     update rate and custom CSS are set per overlay. The settings show the page live; draw a
     cut-out with the mouse, move it, or resize it at its edges and corners (or type exact
     pixels). A page that cannot be reached yet is retried every few seconds.
+  - **Oxytide:** the song that plays in [Oxytide](https://github.com/wildesPepega/oxytide), with the
+    lyrics if you like. Needs *Overlay web page* in Oxytide (*Settings → Overlay & API*) and a
+    browser as above. The picture is cut to the card by itself. Look and lyrics follow Oxytide or
+    are set per overlay. It does not matter which program starts first.
   - Keyboard, mouse and controller are drawn in the colours of the program; a change shows up
     in a running recording.
 - **In-game notifications:** Instant Replay on/off, clip saved (with the real clip length),

@@ -94,16 +94,18 @@ pub struct SettingsEditor {
     /// Live picture of the selected website overlay.
     ov_web: Option<WebPreview>,
     /// Page settings the preview should show, and since when (restart only once typing stopped).
-    ov_web_want: Option<(WebsiteOverlay, std::time::Instant)>,
+    ov_web_want: Option<(PreviewPage, std::time::Instant)>,
     ov_drag: Option<CropDrag>,
     ov_access: bool,
 }
+
+type PreviewPage = (WebsiteOverlay, Option<crate::overlays::web::Fit>);
 
 /// A headless browser rendering the whole page of one website overlay for the editor.
 struct WebPreview {
     corner: Corner,
     /// What is being rendered (cut-out removed, preview frame rate).
-    cfg: WebsiteOverlay,
+    cfg: PreviewPage,
     slot: std::sync::Arc<crate::overlays::Slot>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     error: std::sync::Arc<parking_lot::Mutex<Option<String>>>,
@@ -118,13 +120,13 @@ impl WebPreview {
         WebsiteOverlay { crop_x: 0, crop_y: 0, crop_w: 0, crop_h: 0, fps: 10, url: w.url.trim().to_string(), ..w.clone() }
     }
 
-    fn start(corner: Corner, cfg: WebsiteOverlay) -> WebPreview {
+    fn start(corner: Corner, cfg: PreviewPage) -> WebPreview {
         let slot = std::sync::Arc::new(crate::overlays::Slot::default());
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let error = std::sync::Arc::new(parking_lot::Mutex::new(None));
         let (c2, s2, st2, e2) = (cfg.clone(), slot.clone(), stop.clone(), error.clone());
         std::thread::spawn(move || {
-            if let Err(e) = crate::overlays::web::run(&c2, &s2, &st2) {
+            if let Err(e) = crate::overlays::web::run(&c2.0, c2.1, &s2, &st2) {
                 *e2.lock() = Some(format!("{e:#}"));
             }
         });
@@ -518,6 +520,15 @@ impl SettingsEditor {
             Err(e) => self.info = format!("Could not save: {e:#}"),
         }
     }
+}
+
+/// Names of the overlay themes the user wrote for Oxytide.
+fn own_oxytide_themes() -> Vec<String> {
+    let Some(dir) = dirs::config_dir().map(|d| d.join("oxytide/themes/overlay")) else { return vec![] };
+    let files = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().to_string());
+    let mut names: Vec<String> = files.filter_map(|f| f.strip_suffix(".css").map(String::from)).filter(|n| !OxytideOverlay::THEMES.contains(&n.as_str())).collect();
+    names.sort();
+    names
 }
 
 fn upload_ui(ui: &mut egui::Ui, enabled: bool, on: &mut bool, text: &str) {
@@ -1020,7 +1031,7 @@ impl SettingsEditor {
                 let textured = match slot.kind {
                     OverlayKind::Input => self.ov_input_tex.as_ref().map(|(_, t, _)| t.id()),
                     OverlayKind::Controller => self.ov_pad_tex.as_ref().filter(|(c, _, _)| *c == slot.controller).map(|(_, t, _)| t.id()),
-                    OverlayKind::Website => self.ov_web.as_ref().filter(|p| p.corner == corner).and_then(|p| p.tex.as_ref()).map(|(t, _)| t.id()),
+                    OverlayKind::Website | OverlayKind::Oxytide => self.ov_web.as_ref().filter(|p| p.corner == corner).and_then(|p| p.tex.as_ref()).map(|(t, _)| t.id()),
                     _ => None,
                 };
                 match textured {
@@ -1028,6 +1039,10 @@ impl SettingsEditor {
                         let uv = if slot.kind == OverlayKind::Website { self.crop_uv(&slot) } else { egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)) };
                         if slot.kind == OverlayKind::Website && !slot.website.transparent {
                             painter.rect_filled(r, 0.0, egui::Color32::WHITE.gamma_multiply(tint.a() as f32 / 255.0));
+                        }
+                        if slot.kind == OverlayKind::Oxytide {
+                            // Nothing else is there to see while no music plays.
+                            painter.rect_stroke(r, 0.0, egui::Stroke::new(1.0_f32, egui::Color32::from_white_alpha(70)), egui::StrokeKind::Inside);
                         }
                         painter.image(id, r, uv, tint);
                     }
@@ -1070,7 +1085,7 @@ impl SettingsEditor {
         let corner = self.ov_sel;
         ui.label(bold(format!("{} corner", corner.label()), 16.0));
         let slot = self.cfg.overlays.slot_mut(corner);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             for k in OverlayKind::ALL {
                 ui.selectable_value(&mut slot.kind, k, k.label());
             }
@@ -1217,6 +1232,52 @@ impl SettingsEditor {
                 }
                 self.website_editor(ui, corner);
             }
+            OverlayKind::Oxytide => {
+                let o = &mut slot.oxytide;
+                let mut reload = false;
+                form("ov-oxytide").show(ui, |ui| {
+                    ui.label("Look");
+                    let name = |t: &str| if t.is_empty() { "As in Oxytide".to_string() } else { t.to_string() };
+                    ComboBox::from_id_salt("ov-oxytide-theme").width(300.0).selected_text(name(&o.theme)).show_ui(ui, |ui| {
+                        for t in std::iter::once(String::new()).chain(OxytideOverlay::THEMES.map(String::from)).chain(own_oxytide_themes()) {
+                            let text = name(&t);
+                            ui.selectable_value(&mut o.theme, t, text);
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Lyrics");
+                    ui.horizontal(|ui| {
+                        for l in OxytideLyrics::ALL {
+                            ui.selectable_value(&mut o.lyrics, l, l.label());
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Port");
+                    ui.add(DragValue::new(&mut o.port).range(1..=65535)).on_hover_text("As in Oxytide under Settings, Overlay & API");
+                    ui.end_row();
+                    ui.label("Preview");
+                    ui.horizontal_wrapped(|ui| {
+                        let p = self.ov_web.as_ref().filter(|p| p.corner == corner);
+                        if let Some(e) = p.and_then(|p| p.error.lock().clone()) {
+                            ui.label(RichText::new(e).color(palette().negative));
+                        } else if p.is_some_and(|p| p.tex.is_some()) && self.ov_web_want.is_none() {
+                            ui.label(RichText::new("Connected").color(palette().accent));
+                        } else {
+                            ui.spinner();
+                            ui.label("Loading");
+                        }
+                        reload = ui.button("Reload").clicked();
+                    });
+                    ui.end_row();
+                });
+                ui.label(hint("Shows the song that plays in Oxytide, and nothing while the music is paused. Switch on \"Overlay web page\" in Oxytide under Settings, Overlay & API."));
+                if crate::overlays::web::find_browser().is_none() {
+                    ui.label(RichText::new("No Chromium-based browser found (Chromium, Chrome, Brave, Edge or Vivaldi is needed).").color(palette().negative));
+                }
+                if reload {
+                    self.ov_web = None;
+                }
+            }
             OverlayKind::Controller => {
                 form("ov-pad").show(ui, |ui| {
                     ui.label("Controller");
@@ -1245,7 +1306,7 @@ impl SettingsEditor {
     }
 
     /// Image size used for the preview boxes.
-    fn estimated_size(&self, _corner: Corner, slot: &OverlaySlot) -> (u32, u32) {
+    fn estimated_size(&self, corner: Corner, slot: &OverlaySlot) -> (u32, u32) {
         match slot.kind {
             OverlayKind::Input => self.ov_input_tex.as_ref().map(|(_, _, s)| (s[0] as u32, s[1] as u32)).unwrap_or((700, 260)),
             OverlayKind::Webcam => (16, 9),
@@ -1257,6 +1318,10 @@ impl SettingsEditor {
                 } else {
                     (w.page_width.max(1), w.page_height.max(1))
                 }
+            }
+            OverlayKind::Oxytide => {
+                let p = self.ov_web.as_ref().filter(|p| p.corner == corner);
+                p.and_then(|p| p.tex.as_ref()).map(|(_, s)| (s[0] as u32, s[1] as u32)).unwrap_or((320, 90))
             }
             OverlayKind::None => (16, 9),
         }
@@ -1305,8 +1370,15 @@ impl SettingsEditor {
     /// Keep the live website preview in step with the selected corner and its page settings.
     fn sync_web_preview(&mut self, ctx: &egui::Context) {
         let slot = self.cfg.overlays.slot(self.ov_sel);
-        let want = (slot.kind == OverlayKind::Website && !slot.website.url.trim().is_empty() && crate::overlays::web::find_browser().is_some())
-            .then(|| WebPreview::page_of(&slot.website));
+        let want = match slot.kind {
+            OverlayKind::Website if !slot.website.url.trim().is_empty() => Some((WebPreview::page_of(&slot.website), None)),
+            OverlayKind::Oxytide => {
+                let (page, fit) = slot.oxytide.page(self.ov_sel);
+                Some((WebPreview::page_of(&page), fit))
+            }
+            _ => None,
+        };
+        let want = want.filter(|_| crate::overlays::web::find_browser().is_some());
         let Some(want) = want else {
             self.stop_previews();
             return;
