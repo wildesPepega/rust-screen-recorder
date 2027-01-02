@@ -6,10 +6,10 @@ use std::path::PathBuf;
 use tokio::sync::mpsc::UnboundedSender;
 
 const ICONS: [(&str, &str); 4] = [
-    ("rust-screen-recorder-idle", include_str!("../assets/tray/rust-screen-recorder-idle.svg")),
-    ("rust-screen-recorder-replay", include_str!("../assets/tray/rust-screen-recorder-replay.svg")),
-    ("rust-screen-recorder-recording", include_str!("../assets/tray/rust-screen-recorder-recording.svg")),
-    ("rust-screen-recorder-replay-recording", include_str!("../assets/tray/rust-screen-recorder-replay-recording.svg")),
+    ("rust-screen-recorder-tray-idle", include_str!("../assets/tray/rust-screen-recorder-tray-idle.svg")),
+    ("rust-screen-recorder-tray-replay", include_str!("../assets/tray/rust-screen-recorder-tray-replay.svg")),
+    ("rust-screen-recorder-tray-recording", include_str!("../assets/tray/rust-screen-recorder-tray-recording.svg")),
+    ("rust-screen-recorder-tray-replay-recording", include_str!("../assets/tray/rust-screen-recorder-tray-replay-recording.svg")),
 ];
 
 pub fn icons_dir() -> PathBuf {
@@ -54,10 +54,10 @@ impl ksni::Tray for Tray {
     }
     fn icon_name(&self) -> String {
         match (self.icons.is_some(), self.replay, self.recording) {
-            (true, false, false) => "rust-screen-recorder-idle",
-            (true, true, false) => "rust-screen-recorder-replay",
-            (true, false, true) => "rust-screen-recorder-recording",
-            (true, true, true) => "rust-screen-recorder-replay-recording",
+            (true, false, false) => "rust-screen-recorder-tray-idle",
+            (true, true, false) => "rust-screen-recorder-tray-replay",
+            (true, false, true) => "rust-screen-recorder-tray-recording",
+            (true, true, true) => "rust-screen-recorder-tray-replay-recording",
             (false, _, true) => "media-record",
             (false, true, false) => "media-playlist-repeat",
             (false, false, false) => "camera-video",
@@ -169,7 +169,7 @@ mod tests {
         let mut names = std::collections::HashSet::new();
         for (replay, recording) in [(false, false), (true, false), (false, true), (true, true)] {
             let t = Tray { tx: tx.clone(), replay, recording, target: String::new(), icons: Some(PathBuf::new()) };
-            assert!(ICONS.iter().any(|(n, svg)| *n == t.icon_name() && svg.contains("#fcfcfc")));
+            assert!(ICONS.iter().any(|(n, svg)| *n == t.icon_name() && svg.contains("#fcfcfc") && svg.matches("</svg>").count() == 1));
             names.insert(t.icon_name());
         }
         assert_eq!(names.len(), ICONS.len());
