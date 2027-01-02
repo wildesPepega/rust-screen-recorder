@@ -341,7 +341,7 @@ fn decode(png_data: &[u8], cfg: &WebsiteOverlay) -> Result<Image> {
     Ok(Image { w: cw.max(1), h: ch.max(1), bgra: out })
 }
 
-pub fn spawn(cfg: WebsiteOverlay, slot: Arc<Slot>, stop: Arc<AtomicBool>) -> Result<()> {
+pub fn spawn(cfg: WebsiteOverlay, fit: Option<Fit>, slot: Arc<Slot>, stop: Arc<AtomicBool>) -> Result<()> {
     if cfg.url.trim().is_empty() {
         bail!("no URL set");
     }
@@ -349,7 +349,7 @@ pub fn spawn(cfg: WebsiteOverlay, slot: Arc<Slot>, stop: Arc<AtomicBool>) -> Res
         // Keep trying: the page may belong to a program that is started later (alert/chat tools).
         let mut last_error = String::new();
         while !stop.load(Ordering::SeqCst) {
-            if let Err(e) = run(&cfg, &slot, &stop) {
+            if let Err(e) = run(&cfg, fit, &slot, &stop) {
                 let e = format!("{e:#}");
                 if e != last_error {
                     log::warn!("website overlay {}: {e} – retrying every {} s", cfg.url, RETRY_AFTER.as_secs());
@@ -366,10 +366,67 @@ pub fn spawn(cfg: WebsiteOverlay, slot: Arc<Slot>, stop: Arc<AtomicBool>) -> Res
     Ok(())
 }
 
+/// Cut the picture to what Oxytide's page shows instead of to the crop of the settings.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Fit {
+    /// `?scale` of the page.
+    pub scale: u32,
+    /// Keep room for the lyrics from the start, not only once there are some.
+    pub lyrics: bool,
+}
+
+impl Fit {
+    /// JavaScript that returns `[x, y, width, height]` in page pixels, or null. Two lines of lyrics
+    /// always have room, so that the card does not change its place with every line.
+    fn script(self) -> String {
+        let Fit { scale, lyrics } = self;
+        format!(
+            r#"(() => {{
+                const body = document.body.getBoundingClientRect(), k = innerWidth / body.width, states = document.body.classList;
+                const box = name => {{
+                    const r = document.querySelector(name)?.getBoundingClientRect();
+                    return r?.width && r.height ? {{ l: r.left * k, t: r.top * k, r: r.right * k, b: r.bottom * k }} : null;
+                }};
+                const card = box(".card"), words = box(".lyrics");
+                let a = card ?? words;
+                if (!a) return null;
+                window.rsrLyrics ||= {lyrics} || states.contains("has-lyrics");
+                if (card && words && window.rsrLyrics) {{
+                    window.rsrRoom = Math.max(window.rsrRoom ?? 76 * {scale}, words.b - words.t);
+                    const above = words.t < card.t;
+                    a = {{ l: Math.min(card.l, words.l), r: Math.max(card.r, words.r),
+                          t: above ? words.b - window.rsrRoom : card.t, b: above ? card.b : words.t + window.rsrRoom }};
+                }}
+                const edge = 4 * {scale}, x = Math.max(0, Math.floor(a.l - edge)), y = Math.max(0, Math.floor(a.t - edge));
+                return [x, y, Math.min(innerWidth, Math.ceil(a.r + edge)) - x, Math.min(innerHeight, Math.ceil(a.b + edge)) - y];
+            }})()"#
+        )
+    }
+}
+
+fn parse_area(reply: &Value) -> Option<[u32; 4]> {
+    let v: Vec<u32> = reply["result"]["result"]["value"].as_array()?.iter().filter_map(|n| n.as_u64().map(|n| n as u32)).collect();
+    v.try_into().ok().filter(|[_, _, w, h]: &[u32; 4]| *w > 0 && *h > 0)
+}
+
+/// Without this check a browser would be started every few seconds while Oxytide is closed.
+fn check_oxytide(url: &str) -> Result<()> {
+    let client = reqwest::blocking::Client::builder().timeout(Duration::from_secs(2)).no_proxy().build()?;
+    match client.get(url).send() {
+        Ok(r) if r.status().is_success() => Ok(()),
+        Ok(_) => bail!("switch on \"Overlay web page\" in Oxytide, under Settings, Overlay & API"),
+        Err(_) => bail!("Oxytide is not running, or its overlay page is off or on another port"),
+    }
+}
+
 /// Render the page into `slot` until `stop` is set (blocking). Also used by the settings preview.
-pub fn run(cfg: &WebsiteOverlay, slot: &Slot, stop: &AtomicBool) -> Result<()> {
-    let mut b = Browser::launch(cfg)?;
-    b.setup(cfg)?;
+pub fn run(cfg: &WebsiteOverlay, fit: Option<Fit>, slot: &Slot, stop: &AtomicBool) -> Result<()> {
+    if fit.is_some() {
+        check_oxytide(&cfg.url)?;
+    }
+    let mut cfg = cfg.clone();
+    let mut b = Browser::launch(&cfg)?;
+    b.setup(&cfg)?;
     // Screencasting only works once the navigated page is attached: wait for its load event.
     b.wait_event("Page.loadEventFired", Duration::from_secs(15))?;
     let params = json!({ "format": "png", "maxWidth": cfg.page_width, "maxHeight": cfg.page_height, "everyNthFrame": 1 });
@@ -383,9 +440,26 @@ pub fn run(cfg: &WebsiteOverlay, slot: &Slot, stop: &AtomicBool) -> Result<()> {
     }
     let min_gap = Duration::from_secs_f64(1.0 / cfg.fps.clamp(1, 60) as f64) - Duration::from_millis(2);
     let mut last = Instant::now() - Duration::from_secs(1);
+    // Nothing is shown before the first measurement: that would be the whole page.
+    let mut is_measured = fit.is_none();
+    let mut measuring: Option<u64> = None;
+    let mut asked = Instant::now() - MEASURE_EVERY;
+    let mut picture: Vec<u8> = vec![];
     while !stop.load(Ordering::SeqCst) {
+        if let Some(fit) = fit.filter(|_| asked.elapsed() >= MEASURE_EVERY) {
+            measuring = Some(b.send("Runtime.evaluate", json!({ "expression": fit.script(), "returnByValue": true }))?);
+            asked = Instant::now();
+        }
         let Some(v) = b.read()? else { continue };
-        if v["method"] == "Page.screencastFrame" {
+        if measuring.is_some() && v["id"].as_u64() == measuring {
+            measuring = None;
+            let Some(area) = parse_area(&v) else { continue };
+            if is_measured && area == [cfg.crop_x, cfg.crop_y, cfg.crop_w, cfg.crop_h] {
+                continue;
+            }
+            [cfg.crop_x, cfg.crop_y, cfg.crop_w, cfg.crop_h] = area;
+            is_measured = true;
+        } else if v["method"] == "Page.screencastFrame" {
             let p = &v["params"];
             let session = p["sessionId"].clone();
             b.send("Page.screencastFrameAck", json!({ "sessionId": session }))?;
@@ -394,21 +468,50 @@ pub fn run(cfg: &WebsiteOverlay, slot: &Slot, stop: &AtomicBool) -> Result<()> {
                 continue;
             }
             last = Instant::now();
-            if let Some(data) = p["data"].as_str() {
-                let png_data = base64::engine::general_purpose::STANDARD.decode(data)?;
-                match decode(&png_data, cfg) {
-                    Ok(img) => slot.put(img),
-                    Err(e) => log::debug!("website overlay frame: {e:#}"),
-                }
+            let Some(data) = p["data"].as_str() else { continue };
+            picture = base64::engine::general_purpose::STANDARD.decode(data)?;
+        } else {
+            continue;
+        }
+        if is_measured && !picture.is_empty() {
+            match decode(&picture, &cfg) {
+                Ok(img) => slot.put(img),
+                Err(e) => log::debug!("website overlay frame: {e:#}"),
             }
         }
     }
     Ok(())
 }
 
+/// The card changes its size with the theme, and in some themes with the song.
+const MEASURE_EVERY: Duration = Duration::from_millis(500);
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{Corner, OxytideLyrics, OxytideOverlay};
+
+    #[test]
+    fn oxytide_pages() {
+        let page = |theme: &str, lyrics, corner| OxytideOverlay { port: 7788, theme: theme.into(), lyrics }.page(corner);
+        let (w, fit) = page("", OxytideLyrics::AsInOxytide, Corner::BottomLeft);
+        assert_eq!((w.url.as_str(), w.custom_css.as_str()), ("http://127.0.0.1:7788/?scale=2", ""));
+        assert_eq!(fit, Some(Fit { scale: 2, lyrics: false }));
+        let (w, fit) = page("My&x=1-fill", OxytideLyrics::On, Corner::TopRight);
+        assert_eq!(w.url, "http://127.0.0.1:7788/?scale=2&theme=yx1-fill&lyrics=1");
+        assert!(w.custom_css.contains("top: 10px") && fit.unwrap().lyrics);
+        assert!(page("", OxytideLyrics::Only, Corner::TopLeft).0.url.ends_with("&show=lyrics"));
+    }
+
+    #[test]
+    fn measured_areas() {
+        let reply = |v: Value| json!({ "id": 1, "result": { "result": { "value": v } } });
+        assert_eq!(parse_area(&reply(json!([12, 0, 640, 200]))), Some([12, 0, 640, 200]));
+        for v in [json!(null), json!([1, 2, 3]), json!([0, 0, 0, 9]), json!([-4, 0, 5, 5])] {
+            assert_eq!(parse_area(&reply(v)), None);
+        }
+    }
+
     /// RSR_WEB_TEST=file:///path/page.html cargo test web_overlay -- --nocapture
     #[test]
     fn page_css_combines_zoom_and_custom_css() {
@@ -441,13 +544,20 @@ mod tests {
         let Ok(url) = std::env::var("RSR_WEB_TEST") else { return };
         let zoom_percent = std::env::var("RSR_WEB_ZOOM").ok().and_then(|z| z.parse().ok()).unwrap_or(100);
         let custom_css = std::env::var("RSR_WEB_CSS").unwrap_or_default();
-        let cfg = WebsiteOverlay { url, page_width: 900, page_height: 200, zoom_percent, custom_css, ..Default::default() };
+        let (cfg, fit) = match url.strip_prefix("oxytide:").map(|o| o.split(',').collect::<Vec<_>>()) {
+            // oxytide:PORT,THEME,LYRICS,CORNER
+            Some(o) => {
+                let lyrics = OxytideLyrics::ALL.into_iter().find(|l| format!("{l:?}") == o[2]).unwrap();
+                OxytideOverlay { port: o[0].parse().unwrap(), theme: o[1].into(), lyrics }.page(if o[3] == "top" { Corner::TopLeft } else { Corner::BottomRight })
+            }
+            None => (WebsiteOverlay { url, page_width: 900, page_height: 200, zoom_percent, custom_css, ..Default::default() }, None),
+        };
         let slot = Arc::new(Slot::default());
         let stop = Arc::new(AtomicBool::new(false));
         {
             let (slot, stop) = (slot.clone(), stop.clone());
             std::thread::spawn(move || {
-                if let Err(e) = run(&cfg, &slot, &stop) {
+                if let Err(e) = run(&cfg, fit, &slot, &stop) {
                     eprintln!("website overlay failed: {e:#}");
                 }
             });

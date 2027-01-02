@@ -1,5 +1,5 @@
 //! Video overlays burned into recordings / replay clips: keyboard & mouse input display, controller
-//! input display, webcam and websites (rendered by a headless browser). One source per screen corner.
+//! input display, webcam, websites (rendered by a headless browser) and the now-playing card of Oxytide. One source per screen corner.
 //!
 //! Every source renders into an [`Image`] (straight-alpha BGRA). Encoders ask the [`OverlayHub`]
 //! for the current [`Layer`]s each frame and composite them – on the GPU with `overlay_vaapi`
@@ -123,7 +123,11 @@ impl OverlayHub {
                 OverlayKind::None => continue,
                 OverlayKind::Input => input::spawn(sc.input.clone(), slot.clone(), stop.clone()),
                 OverlayKind::Webcam => webcam::spawn(sc.webcam.clone(), slot.clone(), stop.clone()),
-                OverlayKind::Website => web::spawn(sc.website.clone(), slot.clone(), stop.clone()),
+                OverlayKind::Website => web::spawn(sc.website.clone(), None, slot.clone(), stop.clone()),
+                OverlayKind::Oxytide => {
+                    let (page, fit) = sc.oxytide.page(corner);
+                    web::spawn(page, fit, slot.clone(), stop.clone())
+                }
                 OverlayKind::Controller => controller::spawn(sc.controller.clone(), slot.clone(), stop.clone()),
             };
             match started {
