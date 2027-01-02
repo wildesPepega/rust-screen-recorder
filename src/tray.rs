@@ -2,34 +2,25 @@
 
 use crate::daemon::Event;
 use crate::ipc::Request;
-use std::path::PathBuf;
+use crate::gui::theme::{self, Palette};
+use eframe::egui::Color32;
 use tokio::sync::mpsc::UnboundedSender;
 
-/// No dashes in the names: Plasma shortens an unknown name at each dash, and themes like Papirus have
-/// an icon "rust", the logo of the game.
-const ICONS: [(&str, &str); 4] = [
-    ("rustscreenrecorder_idle", include_str!("../assets/tray/rustscreenrecorder_idle.svg")),
-    ("rustscreenrecorder_rewind", include_str!("../assets/tray/rustscreenrecorder_rewind.svg")),
-    ("rustscreenrecorder_recording", include_str!("../assets/tray/rustscreenrecorder_recording.svg")),
-    ("rustscreenrecorder_rewind_recording", include_str!("../assets/tray/rustscreenrecorder_rewind_recording.svg")),
-];
+const IDLE: &str = include_str!("../assets/tray/video-camera-fill.svg");
+const REPLAY: &str = include_str!("../assets/tray/rewind-fill.svg");
+const RECORDING: &str = include_str!("../assets/tray/record-fill.svg");
 
-pub fn icons_dir() -> PathBuf {
-    dirs::data_dir().unwrap_or_else(std::env::temp_dir).join("rust-screen-recorder/icons")
-}
-
-/// Plasma colours the icons to match the panel. Other trays show the colour in the file, so that is
-/// the text colour of the system.
-fn write_icons() -> std::io::Result<PathBuf> {
-    let base = icons_dir();
-    let dir = base.join("hicolor/scalable/status");
-    std::fs::create_dir_all(&dir)?;
-    let text = crate::gui::theme::Palette::of(&Default::default()).text;
-    let text = format!("#{:02x}{:02x}{:02x}", text.r(), text.g(), text.b());
-    for (name, svg) in ICONS {
-        std::fs::write(dir.join(format!("{name}.svg")), svg.replace("#fcfcfc", &text))?;
-    }
-    Ok(base)
+fn render(svg: &str, color: Color32, opacity: f32, size: u32) -> Option<ksni::Icon> {
+    let svg = svg.replace("currentColor", &format!("#{:02x}{:02x}{:02x}", color.r(), color.g(), color.b()));
+    let tree = resvg::usvg::Tree::from_str(&svg, &Default::default()).ok()?;
+    let mut pm = tiny_skia::Pixmap::new(size, size)?;
+    let scale = size as f32 / tree.size().width();
+    resvg::render(&tree, tiny_skia::Transform::from_scale(scale, scale), &mut pm.as_mut());
+    let argb = pm.pixels().iter().flat_map(|p| {
+        let c = p.demultiply();
+        [(c.alpha() as f32 * opacity).round() as u8, c.red(), c.green(), c.blue()]
+    });
+    Some(ksni::Icon { width: size as i32, height: size as i32, data: argb.collect() })
 }
 
 pub struct Tray {
@@ -37,8 +28,8 @@ pub struct Tray {
     pub replay: bool,
     pub recording: bool,
     pub target: String,
-    /// None: the icons could not be written, use those of the icon theme.
-    icons: Option<PathBuf>,
+    pub text: Color32,
+    pub negative: Color32,
 }
 
 impl Tray {
@@ -54,20 +45,18 @@ impl ksni::Tray for Tray {
     fn title(&self) -> String {
         "Rust Screen Recorder".into()
     }
-    fn icon_name(&self) -> String {
-        match (self.icons.is_some(), self.replay, self.recording) {
-            (true, false, false) => "rustscreenrecorder_idle",
-            (true, true, false) => "rustscreenrecorder_rewind",
-            (true, false, true) => "rustscreenrecorder_recording",
-            (true, true, true) => "rustscreenrecorder_rewind_recording",
-            (false, _, true) => "media-record",
-            (false, true, false) => "media-playlist-repeat",
-            (false, false, false) => "camera-video",
-        }
-        .into()
-    }
-    fn icon_theme_path(&self) -> String {
-        self.icons.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_default()
+    // No icon name: trays look names up in different ways. Plasma with Papirus showed the logo of the
+    // game Rust for "rust-screen-recorder-...", Quickshell did not find the file.
+    fn icon_pixmap(&self) -> Vec<ksni::Icon> {
+        // The shape has to tell the state: some trays paint all icons in one colour.
+        let (svg, color, opacity) = if self.recording {
+            (RECORDING, self.negative, 1.0)
+        } else if self.replay {
+            (REPLAY, self.text, 1.0)
+        } else {
+            (IDLE, self.text, 0.6)
+        };
+        [16, 22, 24, 32, 48, 64].into_iter().filter_map(|size| render(svg, color, opacity, size)).collect()
     }
     fn tool_tip(&self) -> ksni::ToolTip {
         let mut s = vec![];
@@ -147,17 +136,36 @@ impl ksni::Tray for Tray {
     }
 }
 
+/// Reading the system colours can wait for the desktop portal, so not on the async threads.
+async fn colors() -> (Color32, Color32) {
+    let p = tokio::task::spawn_blocking(|| Palette::of(&Default::default())).await;
+    p.map(|p| (p.text, p.negative)).unwrap_or((Color32::WHITE, Color32::RED))
+}
+
 pub async fn spawn(tx: UnboundedSender<Event>) -> Option<ksni::Handle<Tray>> {
     use ksni::TrayMethods;
-    // Not on this thread: reading the system colours can wait for the desktop portal.
-    let icons = tokio::task::spawn_blocking(write_icons).await.ok()?.inspect_err(|e| log::warn!("tray icons: {e}")).ok();
-    match (Tray { tx, replay: false, recording: false, target: String::new(), icons }).spawn().await {
-        Ok(h) => Some(h),
+    let mut stamp = theme::stamp();
+    let (text, negative) = colors().await;
+    let handle = match (Tray { tx, replay: false, recording: false, target: String::new(), text, negative }).spawn().await {
+        Ok(h) => h,
         Err(e) => {
             log::warn!("tray icon unavailable: {e}");
-            None
+            return None;
         }
-    }
+    };
+    let tray = handle.clone();
+    tokio::spawn(async move {
+        while !tray.is_closed() {
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            let now = theme::stamp();
+            if now != stamp {
+                stamp = now;
+                let (text, negative) = colors().await;
+                tray.update(move |t| (t.text, t.negative) = (text, negative)).await;
+            }
+        }
+    });
+    Some(handle)
 }
 
 #[cfg(test)]
@@ -166,15 +174,20 @@ mod tests {
     use ksni::Tray as _;
 
     #[test]
-    fn every_state_has_its_own_icon() {
+    fn every_state_has_its_own_picture() {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut names = std::collections::HashSet::new();
+        let mut seen = std::collections::HashSet::new();
         for (replay, recording) in [(false, false), (true, false), (false, true), (true, true)] {
-            let t = Tray { tx: tx.clone(), replay, recording, target: String::new(), icons: Some(PathBuf::new()) };
-            assert!(ICONS.iter().any(|(n, svg)| *n == t.icon_name() && svg.contains("#fcfcfc") && svg.matches("</svg>").count() == 1));
-            assert!(!t.icon_name().contains('-'));
-            names.insert(t.icon_name());
+            let t = Tray { tx: tx.clone(), replay, recording, target: String::new(), text: Color32::WHITE, negative: Color32::RED };
+            assert!(t.icon_name().is_empty());
+            let icons = t.icon_pixmap();
+            assert_eq!(icons.len(), 6);
+            for i in &icons {
+                assert_eq!(i.data.len() as i32, i.width * i.height * 4);
+                assert!(i.data.chunks(4).any(|p| p[0] > 140) && i.data.chunks(4).any(|p| p[0] == 0));
+            }
+            seen.insert(icons[1].data.clone());
         }
-        assert_eq!(names.len(), ICONS.len());
+        assert_eq!(seen.len(), 3);
     }
 }

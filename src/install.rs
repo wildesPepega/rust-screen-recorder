@@ -109,10 +109,6 @@ pub fn uninstall() -> Result<()> {
     if p.exists() {
         std::fs::remove_file(&p)?;
     }
-    let icons = crate::tray::icons_dir();
-    if icons.exists() {
-        std::fs::remove_dir_all(&icons)?;
-    }
     set_autostart(false)?;
     Ok(())
 }
