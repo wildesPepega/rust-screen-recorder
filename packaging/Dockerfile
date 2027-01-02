@@ -47,5 +47,7 @@ RUN cd ffmpeg-9.1 && ld -r -o /tmp/f.o $(find fftools -name '*.o' ! -name 'ffpro
  && objcopy --redefine-sym main=rsr_ffmpeg_main /tmp/f.o && objcopy --keep-global-symbol=rsr_ffmpeg_main /tmp/f.o \
  && ar rcs /opt/ffmpeg/lib/libfftools.a /tmp/f.o \
  && (cd /usr/lib/x86_64-linux-gnu && cp libx264.a libx265.a libnuma.a libvpx.a libopus.a /opt/ffmpeg/lib/) && cp "$(g++ -print-file-name=libstdc++.a)" /opt/ffmpeg/lib/
+# For the tests, which draw text.
+RUN apt-get install -y --no-install-recommends fontconfig fonts-dejavu-core
 ENV RSR_FFMPEG_DIR=/opt/ffmpeg
 WORKDIR /work

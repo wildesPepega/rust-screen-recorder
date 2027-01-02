@@ -134,6 +134,24 @@ FFmpeg updates of your distribution do not affect it.
 On the very first start KWin may not yet know the launcher entry. If the overlay says "screen
 capture not permitted", run `rust-screen-recorder ctl quit` and start it once more.
 
+### Nix
+
+On NixOS, add the flake to your inputs, import its module and turn the program on:
+
+```nix
+inputs.rust-screen-recorder.url = "github:wildesPepega/rust-screen-recorder";
+
+# in the configuration
+imports = [ rust-screen-recorder.nixosModules.default ];
+programs.rust-screen-recorder.enable = true;
+```
+
+For home-manager there is `rust-screen-recorder.packages.${pkgs.stdenv.hostPlatform.system}.default`,
+and `rust-screen-recorder.overlays.default` adds `pkgs.rust-screen-recorder`. The flake follows the
+main branch, and Nix builds from source with the FFmpeg of nixpkgs. This copy does not update
+itself: `nix flake update` brings the new version. The keyboard, mouse and controller overlays need
+`users.users.<name>.extraGroups = [ "input" ];`.
+
 ## Build from source
 
 There are two ways. The first one is recommended.
@@ -177,7 +195,8 @@ cargo build --release
 ./target/release/rust-screen-recorder
 ```
 
-If you use `rustup`, leave out `rust` and run `rustup default stable` once.
+If you use `rustup`, leave out `rust` and run `rustup default stable` once. With Nix, `nix develop`
+opens a shell with everything the build needs, and `nix build` builds the package.
 
 ### First start
 

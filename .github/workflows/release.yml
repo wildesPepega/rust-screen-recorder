@@ -1,0 +1,68 @@
+name: Release
+
+# Pushing a tag vX.Y.Z builds the release archive and puts it into a draft release of that tag.
+# Only when the draft is published do install.sh and the updater see it. See docs/releasing.md.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: The tag matches the version
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          [[ v$version == "$GITHUB_REF_NAME" ]] || { echo "::error file=Cargo.toml::version $version, but the tag is $GITHUB_REF_NAME"; exit 1; }
+      - run: packaging/build-release.sh
+      # the same container, so the tests run against the FFmpeg that is shipped
+      - name: Tests
+        run: |
+          docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/work" -e HOME=/tmp \
+            -e CARGO_HOME=/work/target/portable/cargo -e CARGO_TARGET_DIR=/work/target/portable/build \
+            rsr-build cargo test --release --locked
+      - name: The archive is complete and the program starts
+        run: |
+          sudo apt-get update && sudo apt-get install -y libva2 libva-drm2 libpipewire-0.3-0t64 libpulse0
+          cd dist
+          sha256sum -c ./*.sha256
+          tar -xzf ./*.tar.gz -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP"/rust-screen-recorder-v*/rust-screen-recorder --help
+          "$RUNNER_TEMP"/rust-screen-recorder-v*/rust-screen-recorder __ffmpeg -version
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: dist
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        # a release written beforehand for this tag gets the files; otherwise a new draft
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* --draft --verify-tag --title "rust-screen-recorder $GITHUB_REF_NAME" --notes ""
+          fi

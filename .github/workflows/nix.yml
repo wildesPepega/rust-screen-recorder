@@ -1,0 +1,36 @@
+name: Nix
+
+on:
+  push:
+    branches: ["**"]
+    paths: &paths
+      - flake.nix
+      - flake.lock
+      - nix/**
+      - Cargo.toml
+      - Cargo.lock
+      - build.rs
+      - ffi/**
+      - protocols/**
+      - src/**
+      - .github/workflows/nix.yml
+  pull_request:
+    paths: *paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  flake:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      # builds the package and runs its tests
+      - run: nix flake check -L
+      - name: The program starts
+        run: |
+          nix build .#rust-screen-recorder
+          result/bin/rust-screen-recorder --help
+          grep "^Exec=$(readlink -f result)/bin/rust-screen-recorder$" result/share/applications/rust-screen-recorder.desktop
